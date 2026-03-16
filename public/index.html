@@ -1,0 +1,235 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+  <title>TorrStream by Johnny</title>
+  
+ <!-- Для Vidaa OS -->
+  <meta name="tv" content="true">
+  <meta http-equiv="X-UA-Compatible" content="IE=edge">
+
+  <!-- HLS.js библиотека -->
+  <script src="https://cdn.jsdelivr.net/npm/hls.js@latest"></script>
+  
+  <!-- CSS стили -->
+  <link rel="stylesheet" href="css/styles.css">
+</head>
+<body>
+
+<div id="main-container">
+  <!-- Экран настроек TorrServer -->
+  <div id="config-screen">
+    <div class="config-card">
+      <h1>TorrStream</h1>
+      <p class="subtitle">TorrServer + HLS стриминг с конвертацией</p>
+      
+      <div class="settings-section">
+        <h2>🔧 Настройки TorrServer</h2>
+        
+        <div class="field-label">URL TorrServer</div>
+        <input type="text" class="text-input" id="torrserver-url" 
+               placeholder="http://localhost:8090" autofocus>
+        
+        <div class="checkbox-container">
+          <input type="checkbox" id="auth-checkbox">
+          <span>Требуется аутентификация</span>
+        </div>
+        
+        <div class="auth-fields" id="auth-fields">
+          <div class="field-label">Логин</div>
+          <input type="text" class="text-input" id="auth-login" placeholder="Логин">
+          
+          <div class="field-label">Пароль</div>
+          <input type="password" class="text-input" id="auth-password" placeholder="Пароль">
+        </div>
+        
+        <div class="server-status" id="server-status">
+          <div class="status-indicator" id="status-indicator"></div>
+          <span id="status-text">Введите адрес сервера</span>
+        </div>
+      </div>
+      
+      <div class="help-text" style="margin-top: 20px; color: #666;">
+        • Введите адрес TorrServer для автоматического подключения<br>
+        • После успешной проверки откроется список торрентов<br>
+        • Настройки сохраняются автоматически
+      </div>
+    </div>
+  </div>
+
+  <!-- Раздел TorrServer с торрентами -->
+  <div id="torrserver-section" style="display: none;">
+        <div class="section-header">
+      <!-- Пустой div слева для баланса -->
+      <div class="placeholder-btn"></div>
+      
+      <!-- Поисковая строка в центре -->
+      <div class="search-container-header">
+        <input type="text" class="search-input-header" id="search-query" placeholder="Поиск фильмов и сериалов...">
+        <button class="search-btn-header" id="search-btn">🔍</button>
+      </div>
+      
+      <!-- Кнопка настроек справа (на месте refresh-torrents) -->
+      <div class="settings-btn" id="settings-btn">⚙️ Настройки</div>
+    </div>
+    
+    <!-- Переключатель между списком торрентов и результатами поиска -->
+    <div class="view-tabs">
+      <button class="view-tab active" id="tab-torrents">📁 Мои торренты</button>
+      <button class="view-tab" id="tab-search">🔍 Результаты поиска</button>
+    </div>
+    
+    <!-- Сетка с торрентами (всегда видна на фоне) -->
+    <div id="torrents-grid"></div>
+    
+    <!-- Контейнер для результатов поиска (оверлей поверх сетки) -->
+    <div id="search-overlay" class="search-overlay hidden">
+      <div class="search-overlay-header">
+        <h3>Результаты поиска</h3>
+        <button class="close-search-btn" id="close-search">✕</button>
+      </div>
+      
+      <!-- Фильтры и сортировка -->
+      <div class="search-filters">
+        <div class="filter-group">
+          <select id="sort-by" class="filter-select">
+            <option value="date-desc">📅 Сначала новые</option>
+            <option value="date-asc">📅 Сначала старые</option>
+            <option value="size-desc">📏 По размеру (убыв.)</option>
+            <option value="size-asc">📏 По размеру (возр.)</option>
+            <option value="sid-desc">🆔 По сидам (убыв.)</option>
+            <option value="sid-asc">🆔 По сидам (возр.)</option>
+            <option value="pir-desc">📊 По пирам (убыв.)</option>
+            <option value="pir-asc">📊 По пирам (возр.)</option>
+          </select>
+        </div>
+        
+        <div class="filter-group">
+          <select id="filter-quality" class="filter-select">
+            <option value="all">🎬 Все качества</option>
+            <option value="2160">4K (2160p)</option>
+            <option value="1080">Full HD (1080p)</option>
+            <option value="720">HD (720p)</option>
+            <option value="480">SD (480p)</option>
+            <option value="360">360p</option>
+          </select>
+        </div>
+        
+        <div class="filter-group">
+          <select id="filter-tracker" class="filter-select">
+            <option value="all">📁 Все трекеры</option>
+          </select>
+        </div>
+        
+        <div class="filter-group">
+          <input type="number" id="filter-year" class="filter-input" placeholder="Год" min="1900" max="2030">
+        </div>
+        
+        <button class="filter-reset-btn" id="reset-filters">✕ Сброс</button>
+      </div>
+      
+      <div id="search-results" class="search-results-list"></div>
+    </div>
+  </div>
+</div>
+
+<!-- Детальный просмотр торрента -->
+<div id="detail-view">
+  <div class="detail-header">
+    <div class="back-btn" id="back-from-detail" style="margin-right: 20px;">←</div>
+    <div class="detail-poster" id="detail-poster"></div>
+    <div class="detail-title">
+      <h2 id="detail-title-text"></h2>
+    </div>
+  </div>
+  <div class="files-list" id="files-list"></div>
+</div>
+
+<!-- Оверлей воспроизведения (блокировка интерфейса) -->
+<div id="playback-overlay">
+  <div class="playback-spinner"></div>
+  <div class="playback-text">Воспроизведение...</div>
+</div>
+
+<!-- Загрузочный оверлей для торрентов -->
+<div id="loading-overlay">
+  <div class="loading-spinner"></div>
+  <div class="loading-text">Загрузка...</div>
+</div>
+
+<!-- Плеер -->
+<div id="player-screen">
+  <video id="video-player" autoplay playsinline crossorigin="anonymous"></video>
+  <!-- Название текущего воспроизводимого файла -->
+  <div id="player-title" class="player-title hidden">Загрузка...</div>
+  <div id="player-overlay">
+    <div id="controls-container">
+      <div id="time-display">
+        <span id="current-time">00:00</span>
+        <span id="duration-time">00:00</span>
+      </div>
+      <input type="range" id="seek-slider" value="0" min="0" max="100" step="0.1">
+      
+      <div class="button-row">
+        <div class="left-buttons">
+          <!-- Кнопки переключения серий -->
+          <button class="control-btn" id="prev-episode-btn" title="Предыдущая серия">⏮️</button>
+          <button class="control-btn" id="play-pause-btn">⏸️</button>
+          <button class="control-btn" id="next-episode-btn" title="Следующая серия">⏭️</button>
+          <!-- Кнопка выбора аудиодорожек -->
+          <button class="control-btn" id="audio-btn" title="Аудиодорожки">☰</button>
+          <!-- Кнопка выбора серий -->
+          <button class="control-btn" id="episodes-btn" title="Список серий">📋</button>
+          <button class="control-btn" id="mute-btn">🔊</button>
+        </div>
+        <div class="volume-container">
+          <span>🔊</span>
+          <input type="range" id="volume-slider" min="0" max="1" step="0.01" value="1">
+        </div>
+      </div>
+    </div>
+  </div>
+  
+  <!-- Панель выбора серий -->
+  <div id="episodes-panel" class="episodes-panel hidden">
+    <div class="episodes-panel-header">
+      <h3>Список серий</h3>
+      <button class="close-panel-btn" id="close-episodes">✕</button>
+    </div>
+    <div class="episodes-list" id="episodes-list"></div>
+  </div>
+
+    <!-- Панель выбора аудиодорожек -->
+  <div id="audio-panel" class="audio-panel hidden">
+    <div class="audio-panel-header">
+      <h3>Аудиодорожки</h3>
+      <button class="close-panel-btn" id="close-audio">✕</button>
+    </div>
+    <div class="audio-list" id="audio-list"></div>
+  </div>
+  
+  <!-- Оверлей загрузки при перемотке -->
+  <div id="loading-player-overlay">
+    <div class="loading-player-spinner"></div>
+    <div class="loading-player-text">Перемотка...</div>
+    <div class="loading-player-time" id="loading-time">00:00</div>
+  </div>
+  
+  <div id="buffer-stats">⏳ загрузка...</div>
+  <div id="player-hint">← Назад для выхода</div>
+  <div id="toggle-buffer-btn" title="показать/скрыть буфер">👁️</div>
+  
+  <!-- Кнопка выхода из плеера -->
+  <div id="exit-player-btn" title="Выйти (ESC)">←</div>
+</div>
+
+<!-- JavaScript модули - порядок важен! -->
+<script src="js/config.js"></script>
+<script src="js/tmdb.js"></script>
+<script src="js/torrents.js"></script>
+<script src="js/player.js"></script>
+<script src="js/app.js"></script>
+
+</body>
+</html>
