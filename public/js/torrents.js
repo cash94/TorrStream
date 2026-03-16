@@ -947,8 +947,14 @@ function showSearchResults() {
   const searchOverlay = document.getElementById('search-overlay');
   const searchTab = document.getElementById('tab-search'); AppState.currentScreen = 'search';
   const torrentsTab = document.getElementById('tab-torrents');
+  const searchInput = document.getElementById('search-query');
   
   if (!searchOverlay || !searchTab || !torrentsTab) return;
+  
+  // Снимаем фокус с поля поиска, чтобы убрать режим редактирования
+  if (searchInput) {
+    searchInput.blur();
+  }
   
   // Показываем оверлей
   searchOverlay.classList.remove('hidden');
