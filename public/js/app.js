@@ -1134,18 +1134,13 @@ async function init() {
         
         if (focused) {
           if (focused.id === 'search-query') {
-            // Если фокус на поиске - переключаем режим ввода
-            if (document.activeElement === focused) {
-              // Если уже в режиме ввода - выходим
-              focused.blur();
-              // Оставляем синюю рамку
-              focused.classList.add('focused');
-            } else {
-              // Если не в режиме ввода - входим
+            // Если фокус на поиске и мы не в режиме ввода текста - входим в режим ввода
+            if (document.activeElement !== focused) {
               focused.focus();
               // Убираем синюю рамку (она заменяется курсором)
               focused.classList.remove('focused');
             }
+            // Если уже в режиме ввода - ничего не делаем, ждем Enter для поиска
           } else if (focused.id === 'settings-btn') {
             // Кнопка настроек
             focused.click();
@@ -1176,10 +1171,19 @@ async function init() {
       if (isKeyPressed('UP', key) || isKeyPressed('LEFT', key) || isKeyPressed('RIGHT', key)) {
         return;
       }
-      // Для OK/Enter - выполняем поиск
+      // Для OK/Enter - выполняем поиск и убираем фокус
       if (isKeyPressed('OK', key)) {
         e.preventDefault();
         document.getElementById('search-btn')?.click();
+        // Убираем фокус с поля ввода
+        activeElement.blur();
+        // Обновляем список фокусируемых элементов
+        updateFocusableElements();
+        // Находим индекс поля поиска в списке и устанавливаем фокус на него
+        const searchIndex = focusableElements.findIndex(el => el.id === 'search-query');
+        if (searchIndex !== -1) {
+          setFocus(searchIndex);
+        }
         return;
       }
     }
