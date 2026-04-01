@@ -74,53 +74,65 @@ jobs:
           path: ${{ matrix.output }}
           compression-level: 0
 
-  # Сборка для ARM32 с использованием простого скрипта
-  build-arm32:
+  # Сборка для ARM32 (armv7) с использованием Alpine Linux
+  build-arm32-alpine:
     runs-on: ubuntu-latest
     strategy:
       matrix:
         include:
           - output: TorrStream-linux-armv7
-            arch: armv7l
+            arch_name: armv7
           - output: TorrStream-linux-arm32
-            arch: armv7l
+            arch_name: arm32
     
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
       
-      - name: Set up QEMU
+      - name: Set up QEMU for ARM emulation
         uses: docker/setup-qemu-action@v3
         with:
           platforms: arm
       
-      - name: Build with Docker and direct Node.js
+      - name: Build with Alpine Linux for ${{ matrix.arch_name }}
         run: |
           docker run --rm \
             -v $(pwd):/app \
             -w /app \
             --platform linux/arm/v7 \
-            arm32v7/node:18 \
+            arm32v7/node:18-alpine \
             sh -c "
-              echo '=== Installing dependencies ===' && \
+              echo '=== Installing build dependencies ===' && \
+              apk add --no-cache \
+                python3 \
+                make \
+                g++ \
+                git \
+                bash && \
+              echo '=== Python version ===' && \
+              python3 --version && \
+              echo '=== Installing npm dependencies ===' && \
               npm install && \
-              echo '=== Creating bundle ===' && \
-              npm install -g pkg@5.8.1 && \
-              pkg server.js --targets node18-linux-armv7 --output ${{ matrix.output }} --no-bytecode --public-packages \"*\" --options no-warnings
+              echo '=== Installing pkg ===' && \
+              npm install -g pkg && \
+              echo '=== Building for ${{ matrix.arch_name }} ===' && \
+              pkg server.js --targets node18-linux-armv7 --output ${{ matrix.output }} && \
+              echo '=== Build completed ===' && \
+              ls -lh ${{ matrix.output }}
             "
       
-      - name: Verify and upload
+      - name: Verify executable
         run: |
           if [ -f "${{ matrix.output }}" ]; then
-            echo "✓ Build successful for ${{ matrix.output }}"
+            echo "✓ Successfully built ${{ matrix.output }}"
             ls -lh ${{ matrix.output }}
-            file ${{ matrix.output }}
+            file ${{ matrix.output }} || true
           else
-            echo "✗ Build failed for ${{ matrix.output }}"
+            echo "✗ Failed to build ${{ matrix.output }}"
             exit 1
           fi
       
-      - name: Upload artifact
+      - name: Upload artifact for ${{ matrix.arch_name }}
         uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.output }}
