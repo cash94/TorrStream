@@ -11,7 +11,6 @@ jobs:
   build:
     runs-on: ${{ matrix.os }}
     strategy:
-      fail-fast: false  # Не отменять другие сборки при ошибке
       matrix:
         include:
           # Windows x64
@@ -20,7 +19,6 @@ jobs:
             output: TorrStream-windows-x64.exe
             platform: windows
             arch: x64
-            use-docker: false
             
           # Linux x64 (amd64)
           - os: ubuntu-latest
@@ -28,7 +26,6 @@ jobs:
             output: TorrStream-linux-amd64
             platform: linux
             arch: x64
-            use-docker: false
             
           # Linux ARM64
           - os: ubuntu-latest
@@ -36,23 +33,13 @@ jobs:
             output: TorrStream-linux-arm64
             platform: linux
             arch: arm64
-            use-docker: false
-            
-          # Linux ARMv7 (Raspberry Pi 2/3) - через Docker
-          - os: ubuntu-latest
-            target: node18-linux-armv7
-            output: TorrStream-linux-armv7
-            platform: linux
-            arch: armv7
-            use-docker: true
-            
+                        
           # macOS ARM64 (Apple Silicon)
           - os: macos-latest
             target: node18-macos-arm64
             output: TorrStream-macos-arm64
             platform: macos
             arch: arm64
-            use-docker: false
             
           # macOS x64 (Intel)
           - os: macos-latest
@@ -60,121 +47,29 @@ jobs:
             output: TorrStream-macos-x64
             platform: macos
             arch: x64
-            use-docker: false
 
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
       
-      # Установка QEMU для эмуляции ARM (требуется для Docker сборки ARMv7)
-      - name: Set up QEMU
-        if: matrix.use-docker == true
-        uses: docker/setup-qemu-action@v3
-        with:
-          platforms: arm
-      
-      # Установка Docker Buildx (для лучшей кросс-компиляции)
-      - name: Set up Docker Buildx
-        if: matrix.use-docker == true
-        uses: docker/setup-buildx-action@v3
-      
-      # Обычная установка Node.js (для платформ без Docker)
       - name: Setup Node.js
-        if: matrix.use-docker != true
         uses: actions/setup-node@v4
         with:
           node-version: '18'
           cache: 'npm'
       
-      # Установка зависимостей (для платформ без Docker)
       - name: Install dependencies
-        if: matrix.use-docker != true
         run: npm install
       
-      # Установка pkg (для платформ без Docker)
       - name: Install pkg
-        if: matrix.use-docker != true
         run: npm install -g pkg
       
-      # Сборка для обычных платформ
-      - name: Build with pkg (native)
-        if: matrix.use-docker != true
+      - name: Build with pkg
         run: pkg server.js --targets ${{ matrix.target }} --output ${{ matrix.output }}
       
-      # Сборка для ARMv7 через Docker
-      - name: Build for ARMv7 with Docker
-        if: matrix.use-docker == true
-        run: |
-          echo "🔨 Building for ARMv7 using Docker..."
-          
-          # Создаем временный Dockerfile для сборки
-          cat > Dockerfile.build << 'EOF'
-          FROM node:18-bullseye
-          
-          RUN apt-get update && apt-get install -y \
-            build-essential \
-            python3 \
-            && rm -rf /var/lib/apt/lists/*
-          
-          RUN npm install -g pkg
-          
-          WORKDIR /app
-          
-          COPY package*.json ./
-          RUN npm install
-          
-          COPY . .
-          
-          CMD ["pkg", "server.js", "--targets", "node18-linux-armv7", "--output", "TorrStream-linux-armv7"]
-          EOF
-          
-          # Собираем образ и запускаем контейнер
-          docker build -f Dockerfile.build -t torrstream-builder-armv7 .
-          
-          # Запускаем контейнер и копируем результат
-          docker run --rm \
-            -v ${PWD}:/app \
-            -w /app \
-            torrstream-builder-armv7 \
-            bash -c "npm install && npm install -g pkg && pkg server.js --targets node18-linux-armv7 --output ${{ matrix.output }}"
-          
-          # Проверяем результат
-          if [ -f "${{ matrix.output }}" ]; then
-            echo "✅ ARMv7 build successful!"
-            ls -lh ${{ matrix.output }}
-          else
-            echo "❌ ARMv7 build failed!"
-            exit 1
-          fi
-      
-      # Альтернативный вариант: прямая сборка через Docker без создания Dockerfile
-      - name: Build for ARMv7 with Docker (alternative)
-        if: matrix.use-docker == true && false  # Отключено, используем предыдущий шаг
-        run: |
-          docker run --rm \
-            -v ${PWD}:/app \
-            -w /app \
-            --platform linux/arm/v7 \
-            node:18-bullseye \
-            bash -c "apt-get update && apt-get install -y build-essential python3 && npm install && npm install -g pkg && pkg server.js --targets node18-linux-armv7 --output ${{ matrix.output }}"
-      
-      # Проверка результата сборки
-      - name: Verify build
-        run: |
-          if [ -f "${{ matrix.output }}" ]; then
-            echo "✅ Build successful: ${{ matrix.output }}"
-            file ${{ matrix.output }} || echo "File info not available"
-            echo "Size: $(du -h ${{ matrix.output }} | cut -f1)"
-          else
-            echo "⚠️ Build failed or file not found: ${{ matrix.target }}"
-            # Не завершаем с ошибкой, чтобы другие платформы продолжили сборку
-          fi
-      
-      # Загрузка артефакта (если файл существует)
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.output }}
           path: ${{ matrix.output }}
-          if-no-files-found: warn
           compression-level: 0
