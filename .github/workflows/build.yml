@@ -33,20 +33,6 @@ jobs:
             output: TorrStream-linux-arm64
             platform: linux
             arch: arm64
-          
-          # Linux ARMv7 (32-bit)
-          - os: ubuntu-latest
-            target: node18-linux-armv7
-            output: TorrStream-linux-armv7
-            platform: linux
-            arch: armv7
-          
-          # Linux ARM32 (armhf)
-          - os: ubuntu-latest
-            target: node18-linux-armhf
-            output: TorrStream-linux-armhf
-            platform: linux
-            arch: armhf
                                     
           # macOS ARM64 (Apple Silicon)
           - os: macos-latest
@@ -80,6 +66,47 @@ jobs:
       
       - name: Build with pkg
         run: pkg server.js --targets ${{ matrix.target }} --output ${{ matrix.output }}
+      
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.output }}
+          path: ${{ matrix.output }}
+          compression-level: 0
+
+  # Сборка для ARM32 (armv7) с использованием Docker
+  build-arm32:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        include:
+          - output: TorrStream-linux-armv7
+            target: node16-linux-armv7
+            arch_name: armv7
+          - output: TorrStream-linux-arm32
+            target: node16-linux-armv7
+            arch_name: arm32
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+      
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm
+      
+      - name: Build in ARM32 container
+        run: |
+          docker run --rm \
+            -v $(pwd):/app \
+            -w /app \
+            arm32v7/node:16 \
+            sh -c "
+              npm install && \
+              npm install -g pkg && \
+              pkg server.js --targets ${{ matrix.target }} --output ${{ matrix.output }}
+            "
       
       - name: Upload artifact
         uses: actions/upload-artifact@v4
