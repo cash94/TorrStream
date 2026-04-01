@@ -74,17 +74,15 @@ jobs:
           path: ${{ matrix.output }}
           compression-level: 0
 
-  # Сборка для ARM32 (armv7) с использованием Docker
+  # Сборка для ARM32 с использованием Node.js 18 через Docker
   build-arm32:
     runs-on: ubuntu-latest
     strategy:
       matrix:
         include:
           - output: TorrStream-linux-armv7
-            target: node16-linux-armv7
             arch_name: armv7
           - output: TorrStream-linux-arm32
-            target: node16-linux-armv7
             arch_name: arm32
     
     steps:
@@ -96,16 +94,19 @@ jobs:
         with:
           platforms: arm
       
-      - name: Build in ARM32 container
+      - name: Build in ARM32 container with Node.js 18
         run: |
           docker run --rm \
             -v $(pwd):/app \
             -w /app \
-            arm32v7/node:16 \
+            --platform linux/arm/v7 \
+            arm32v7/node:18 \
             sh -c "
+              echo '=== Installing dependencies for ${{ matrix.arch_name }} ===' && \
               npm install && \
               npm install -g pkg && \
-              pkg server.js --targets ${{ matrix.target }} --output ${{ matrix.output }}
+              echo '=== Building for ${{ matrix.arch_name }} ===' && \
+              pkg server.js --targets node18-linux-armv7 --output ${{ matrix.output }}
             "
       
       - name: Upload artifact
