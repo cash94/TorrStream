@@ -11,7 +11,7 @@ jobs:
   build:
     runs-on: ${{ matrix.os }}
     strategy:
-      fail-fast: false  # Отключаем быструю остановку
+      fail-fast: false
       matrix:
         include:
           # Windows x64
@@ -29,12 +29,11 @@ jobs:
             target: node18-linux-arm64
             output: TorrStream-server-linux-arm64
             
-          # Linux ARMv7 - требует специальной обработки
+          # Linux ARMv7 - используем Docker
           - os: ubuntu-latest
             target: node18-linux-armv7
             output: TorrStream-server-linux-armv7
-            # Для ARMv7 нужен QEMU
-            setup-qemu: true
+            use-docker: true
             
           # macOS ARM64
           - os: macos-latest
@@ -50,34 +49,65 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
       
-      - name: Setup QEMU for ARMv7
-        if: matrix.setup-qemu == true
-        uses: docker/setup-qemu-action@v3
-        with:
-          platforms: arm
-      
       - name: Setup Node.js
+        if: matrix.use-docker != true
         uses: actions/setup-node@v4
         with:
           node-version: '18'
       
-      - name: Install dependencies
+      # Специальная обработка для Windows
+      - name: Setup for Windows
+        if: runner.os == 'Windows'
         run: |
-          # Проверяем наличие package.json
+          # Создаем package.json если нет
+          if not exist package.json (
+            echo {"name":"TorrStream-server","version":"1.0.0","main":"server.js","dependencies":{"express":"^4.18.2","cors":"^2.8.5"}} > package.json
+          )
+          # Устанавливаем зависимости
+          npm install
+          npm install -g pkg
+      
+      # Сборка для Linux/MacOS (без Docker)
+      - name: Install dependencies (Linux/MacOS)
+        if: runner.os != 'Windows' && matrix.use-docker != true
+        run: |
           if [ ! -f package.json ]; then
             echo '{"name":"TorrStream-server","version":"1.0.0","main":"server.js","dependencies":{"express":"^4.18.2","cors":"^2.8.5"}}' > package.json
           fi
           npm install
+          npm install -g pkg
       
-      - name: Install pkg
-        run: npm install -g pkg
-      
-      - name: Build with pkg
+      # Сборка для обычных платформ
+      - name: Build with pkg (Standard)
+        if: matrix.use-docker != true
         run: pkg server.js --targets ${{ matrix.target }} --output ${{ matrix.output }}
       
+      # Сборка для Windows (с дополнительной обработкой)
+      - name: Build for Windows (Special)
+        if: runner.os == 'Windows'
+        run: |
+          # Проверяем существование server.js
+          if not exist server.js (
+            echo "Error: server.js not found!"
+            exit 1
+          )
+          # Собираем с verbose выводом
+          pkg server.js --targets ${{ matrix.target }} --output ${{ matrix.output }} --verbose
+      
+      # Сборка для ARMv7 через Docker
+      - name: Build for ARMv7 with Docker
+        if: matrix.use-docker == true
+        run: |
+          docker run --rm \
+            -v ${PWD}:/app \
+            -w /app \
+            node:18-bullseye \
+            bash -c "npm install && npm install -g pkg && pkg server.js --targets node18-linux-armv7 --output ${{ matrix.output }}"
+      
+      # Загрузка артефактов для всех платформ
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.output }}
           path: ${{ matrix.output }}
-          if-no-files-found: warn  # Не fail если файл не найден
+          if-no-files-found: warn
