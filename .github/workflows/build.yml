@@ -33,6 +33,12 @@ jobs:
             output: TorrStream-linux-arm64
             platform: linux
             arch: arm64
+            # Linux ARM32
+          - os: ubuntu-latest
+            target: node18-linux-arm32
+            output: TorrStream-linux-arm32
+            platform: linux
+            arch: arm32
                         
           # macOS ARM64 (Apple Silicon)
           - os: macos-latest
