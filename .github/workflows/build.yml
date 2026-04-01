@@ -15,59 +15,38 @@ jobs:
         include:
           # Windows x64
           - os: windows-latest
-            target: windows-x64
+            target: node18-win-x64
             output: TorrStream-windows-x64.exe
             platform: windows
             arch: x64
-            use_nexe: false
             
-          # Linux x64
+          # Linux x64 (amd64)
           - os: ubuntu-latest
-            target: linux-x64
+            target: node18-linux-x64
             output: TorrStream-linux-amd64
             platform: linux
             arch: x64
-            use_nexe: false
             
           # Linux ARM64
           - os: ubuntu-latest
-            target: linux-arm64
+            target: node18-linux-arm64
             output: TorrStream-linux-arm64
             platform: linux
             arch: arm64
-            use_nexe: false
-            
-          # Linux ARMv7
-          - os: ubuntu-latest
-            target: linux-armv7l
-            output: TorrStream-linux-armv7
-            platform: linux
-            arch: armv7
-            use_nexe: true
-            
-          # Linux ARM32
-          - os: ubuntu-latest
-            target: linux-armv7l
-            output: TorrStream-linux-arm32
-            platform: linux
-            arch: arm32
-            use_nexe: true
                                     
-          # macOS ARM64
+          # macOS ARM64 (Apple Silicon)
           - os: macos-latest
-            target: macos-arm64
+            target: node18-macos-arm64
             output: TorrStream-macos-arm64
             platform: macos
             arch: arm64
-            use_nexe: false
             
-          # macOS x64
+          # macOS x64 (Intel)
           - os: macos-latest
-            target: macos-x64
+            target: node18-macos-x64
             output: TorrStream-macos-x64
             platform: macos
             arch: x64
-            use_nexe: false
 
     steps:
       - name: Checkout code
@@ -83,32 +62,151 @@ jobs:
         run: npm install
       
       - name: Install pkg
-        if: matrix.use_nexe == false
         run: npm install -g pkg
       
-      - name: Install nexe
-        if: matrix.use_nexe == true
-        run: npm install -g nexe
-      
       - name: Build with pkg
-        if: matrix.use_nexe == false
-        run: pkg server.js --targets node18-${{ matrix.target }} --output ${{ matrix.output }}
+        run: pkg server.js --targets ${{ matrix.target }} --output ${{ matrix.output }}
       
-      - name: Build with nexe for ARM32
-        if: matrix.use_nexe == true
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.output }}
+          path: ${{ matrix.output }}
+          compression-level: 0
+
+  # Сборка для ARM32 (armv7) с использованием Docker на Ubuntu 20.04
+  build-arm32:
+    runs-on: ubuntu-20.04
+    strategy:
+      matrix:
+        include:
+          # ARMv7 сборка
+          - output: TorrStream-linux-armv7
+            container: arm32v7/node:16
+            target: node16-linux-armv7
+            arch_name: armv7
+            
+          # ARM32 сборка
+          - output: TorrStream-linux-arm32
+            container: arm32v7/node:16
+            target: node16-linux-armv7
+            arch_name: arm32
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+      
+      - name: Set up QEMU for ARM emulation
+        uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm
+      
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+      
+      - name: Install dependencies in ARM32 container
         run: |
-          # Для ARM32 нужно установить дополнительные зависимости
+          docker run --rm \
+            -v $(pwd):/app \
+            -w /app \
+            ${{ matrix.container }} \
+            sh -c "
+              echo '=== Installing dependencies for ${{ matrix.arch_name }} ===' && \
+              npm install && \
+              npm install -g pkg
+            "
+      
+      - name: Build executable for ${{ matrix.arch_name }}
+        run: |
+          docker run --rm \
+            -v $(pwd):/app \
+            -w /app \
+            ${{ matrix.container }} \
+            sh -c "
+              echo '=== Building for ${{ matrix.arch_name }} ===' && \
+              pkg server.js --targets ${{ matrix.target }} --output ${{ matrix.output }}
+            "
+      
+      - name: Verify executable
+        run: |
+          if [ -f "${{ matrix.output }}" ]; then
+            echo "✓ Executable ${{ matrix.output }} created successfully"
+            ls -lh ${{ matrix.output }}
+          else
+            echo "✗ Failed to create ${{ matrix.output }}"
+            exit 1
+          fi
+      
+      - name: Upload artifact for ${{ matrix.arch_name }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.output }}
+          path: ${{ matrix.output }}
+          compression-level: 0
+
+  # Альтернативная сборка ARM32 без Docker (нативный кросс-компилятор)
+  build-arm32-native:
+    runs-on: ubuntu-20.04
+    strategy:
+      matrix:
+        include:
+          - output: TorrStream-linux-armv7-native
+            target: node16-linux-armv7
+            arch_name: armv7
+          - output: TorrStream-linux-arm32-native
+            target: node16-linux-armv7
+            arch_name: arm32
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+      
+      - name: Setup Node.js 16 for ARM32
+        uses: actions/setup-node@v4
+        with:
+          node-version: '16'
+          cache: 'npm'
+      
+      - name: Install ARM32 cross-compilation dependencies
+        run: |
           sudo dpkg --add-architecture armhf
           sudo apt-get update
           sudo apt-get install -y \
             gcc-arm-linux-gnueabihf \
-            g++-arm-linux-gnueabihf
-          
-          nexe server.js \
-            --target ${{ matrix.target }}-18.17.0 \
+            g++-arm-linux-gnueabihf \
+            libc6-dev-armhf-cross \
+            binutils-arm-linux-gnueabihf
+      
+      - name: Install project dependencies
+        run: npm install
+      
+      - name: Install pkg
+        run: npm install -g pkg
+      
+      - name: Set ARM32 environment variables
+        run: |
+          export CC=arm-linux-gnueabihf-gcc
+          export CXX=arm-linux-gnueabihf-g++
+          export PKG_CROSS_COMPILE=true
+      
+      - name: Build with pkg for ${{ matrix.arch_name }}
+        run: |
+          pkg server.js \
+            --targets ${{ matrix.target }} \
             --output ${{ matrix.output }}
       
-      - name: Upload artifact
+      - name: Verify executable
+        run: |
+          if [ -f "${{ matrix.output }}" ]; then
+            echo "✓ Executable ${{ matrix.output }} created successfully"
+            ls -lh ${{ matrix.output }}
+            file ${{ matrix.output }}
+          else
+            echo "✗ Failed to create ${{ matrix.output }}"
+            exit 1
+          fi
+      
+      - name: Upload artifact for ${{ matrix.arch_name }} (native)
         uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.output }}
