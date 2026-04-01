@@ -74,16 +74,16 @@ jobs:
           path: ${{ matrix.output }}
           compression-level: 0
 
-  # Сборка для ARM32 с использованием Node.js 18 через Docker
+  # Сборка для ARM32 с использованием простого скрипта
   build-arm32:
     runs-on: ubuntu-latest
     strategy:
       matrix:
         include:
           - output: TorrStream-linux-armv7
-            arch_name: armv7
+            arch: armv7l
           - output: TorrStream-linux-arm32
-            arch_name: arm32
+            arch: armv7l
     
     steps:
       - name: Checkout code
@@ -94,7 +94,7 @@ jobs:
         with:
           platforms: arm
       
-      - name: Build in ARM32 container with Node.js 18
+      - name: Build with Docker and direct Node.js
         run: |
           docker run --rm \
             -v $(pwd):/app \
@@ -102,12 +102,23 @@ jobs:
             --platform linux/arm/v7 \
             arm32v7/node:18 \
             sh -c "
-              echo '=== Installing dependencies for ${{ matrix.arch_name }} ===' && \
+              echo '=== Installing dependencies ===' && \
               npm install && \
-              npm install -g pkg && \
-              echo '=== Building for ${{ matrix.arch_name }} ===' && \
-              pkg server.js --targets node18-linux-armv7 --output ${{ matrix.output }}
+              echo '=== Creating bundle ===' && \
+              npm install -g pkg@5.8.1 && \
+              pkg server.js --targets node18-linux-armv7 --output ${{ matrix.output }} --no-bytecode --public-packages \"*\" --options no-warnings
             "
+      
+      - name: Verify and upload
+        run: |
+          if [ -f "${{ matrix.output }}" ]; then
+            echo "✓ Build successful for ${{ matrix.output }}"
+            ls -lh ${{ matrix.output }}
+            file ${{ matrix.output }}
+          else
+            echo "✗ Build failed for ${{ matrix.output }}"
+            exit 1
+          fi
       
       - name: Upload artifact
         uses: actions/upload-artifact@v4
