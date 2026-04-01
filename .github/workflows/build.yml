@@ -8,6 +8,7 @@ on:
   workflow_dispatch:
 
 jobs:
+  # Основные сборки для x64, ARM64
   build:
     runs-on: ${{ matrix.os }}
     strategy:
@@ -20,7 +21,7 @@ jobs:
             platform: windows
             arch: x64
             
-          # Linux x64 (amd64)
+          # Linux x64
           - os: ubuntu-latest
             target: node18-linux-x64
             output: TorrStream-linux-amd64
@@ -34,14 +35,14 @@ jobs:
             platform: linux
             arch: arm64
                                     
-          # macOS ARM64 (Apple Silicon)
+          # macOS ARM64
           - os: macos-latest
             target: node18-macos-arm64
             output: TorrStream-macos-arm64
             platform: macos
             arch: arm64
             
-          # macOS x64 (Intel)
+          # macOS x64
           - os: macos-latest
             target: node18-macos-x64
             output: TorrStream-macos-x64
@@ -65,6 +66,56 @@ jobs:
         run: npm install -g pkg
       
       - name: Build with pkg
+        run: pkg server.js --targets ${{ matrix.target }} --output ${{ matrix.output }}
+      
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.output }}
+          path: ${{ matrix.output }}
+          compression-level: 0
+
+  # Специальная сборка для ARM32 (32-bit)
+  build-arm32:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        include:
+          - target: node16-linux-armv7
+            output: TorrStream-linux-armv7
+            arch: armv7
+          - target: node16-linux-armv7
+            output: TorrStream-linux-arm32
+            arch: arm32
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+      
+      - name: Setup Node.js (v16 for ARM32)
+        uses: actions/setup-node@v4
+        with:
+          node-version: '16'
+          cache: 'npm'
+      
+      - name: Install 32-bit ARM dependencies
+        run: |
+          sudo dpkg --add-architecture armhf
+          sudo apt-get update
+          sudo apt-get install -y \
+            libc6:armhf \
+            libstdc++6:armhf \
+            gcc-arm-linux-gnueabihf \
+            g++-arm-linux-gnueabihf
+          echo "32-bit ARM dependencies installed"
+      
+      - name: Install dependencies
+        run: npm install
+      
+      - name: Install pkg
+        run: npm install -g pkg
+      
+      - name: Build with pkg for ${{ matrix.arch }}
         run: pkg server.js --targets ${{ matrix.target }} --output ${{ matrix.output }}
       
       - name: Upload artifact
