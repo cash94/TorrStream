@@ -8,7 +8,6 @@ on:
   workflow_dispatch:
 
 jobs:
-  # Основные сборки для x64, ARM64
   build:
     runs-on: ${{ matrix.os }}
     strategy:
@@ -16,38 +15,59 @@ jobs:
         include:
           # Windows x64
           - os: windows-latest
-            target: node18-win-x64
+            target: windows-x64
             output: TorrStream-windows-x64.exe
             platform: windows
             arch: x64
+            use_nexe: false
             
           # Linux x64
           - os: ubuntu-latest
-            target: node18-linux-x64
+            target: linux-x64
             output: TorrStream-linux-amd64
             platform: linux
             arch: x64
+            use_nexe: false
             
           # Linux ARM64
           - os: ubuntu-latest
-            target: node18-linux-arm64
+            target: linux-arm64
             output: TorrStream-linux-arm64
             platform: linux
             arch: arm64
+            use_nexe: false
+            
+          # Linux ARMv7
+          - os: ubuntu-latest
+            target: linux-armv7l
+            output: TorrStream-linux-armv7
+            platform: linux
+            arch: armv7
+            use_nexe: true
+            
+          # Linux ARM32
+          - os: ubuntu-latest
+            target: linux-armv7l
+            output: TorrStream-linux-arm32
+            platform: linux
+            arch: arm32
+            use_nexe: true
                                     
           # macOS ARM64
           - os: macos-latest
-            target: node18-macos-arm64
+            target: macos-arm64
             output: TorrStream-macos-arm64
             platform: macos
             arch: arm64
+            use_nexe: false
             
           # macOS x64
           - os: macos-latest
-            target: node18-macos-x64
+            target: macos-x64
             output: TorrStream-macos-x64
             platform: macos
             arch: x64
+            use_nexe: false
 
     steps:
       - name: Checkout code
@@ -63,60 +83,30 @@ jobs:
         run: npm install
       
       - name: Install pkg
+        if: matrix.use_nexe == false
         run: npm install -g pkg
       
+      - name: Install nexe
+        if: matrix.use_nexe == true
+        run: npm install -g nexe
+      
       - name: Build with pkg
-        run: pkg server.js --targets ${{ matrix.target }} --output ${{ matrix.output }}
+        if: matrix.use_nexe == false
+        run: pkg server.js --targets node18-${{ matrix.target }} --output ${{ matrix.output }}
       
-      - name: Upload artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: ${{ matrix.output }}
-          path: ${{ matrix.output }}
-          compression-level: 0
-
-  # Специальная сборка для ARM32 (32-bit)
-  build-arm32:
-    runs-on: ubuntu-latest
-    strategy:
-      matrix:
-        include:
-          - target: node16-linux-armv7
-            output: TorrStream-linux-armv7
-            arch: armv7
-          - target: node16-linux-armv7
-            output: TorrStream-linux-arm32
-            arch: arm32
-    
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-      
-      - name: Setup Node.js (v16 for ARM32)
-        uses: actions/setup-node@v4
-        with:
-          node-version: '16'
-          cache: 'npm'
-      
-      - name: Install 32-bit ARM dependencies
+      - name: Build with nexe for ARM32
+        if: matrix.use_nexe == true
         run: |
+          # Для ARM32 нужно установить дополнительные зависимости
           sudo dpkg --add-architecture armhf
           sudo apt-get update
           sudo apt-get install -y \
-            libc6:armhf \
-            libstdc++6:armhf \
             gcc-arm-linux-gnueabihf \
             g++-arm-linux-gnueabihf
-          echo "32-bit ARM dependencies installed"
-      
-      - name: Install dependencies
-        run: npm install
-      
-      - name: Install pkg
-        run: npm install -g pkg
-      
-      - name: Build with pkg for ${{ matrix.arch }}
-        run: pkg server.js --targets ${{ matrix.target }} --output ${{ matrix.output }}
+          
+          nexe server.js \
+            --target ${{ matrix.target }}-18.17.0 \
+            --output ${{ matrix.output }}
       
       - name: Upload artifact
         uses: actions/upload-artifact@v4
