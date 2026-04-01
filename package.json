@@ -1,0 +1,66 @@
+{
+  "name": "videoloop-server",
+  "version": "1.0.0",
+  "description": "Сервер для стриминга видео, HLS конвертации и поддержки YouTube/TorrServer",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "nodemon server.js",
+    "build": "pkg server.js --targets node18-win-x64,node18-linux-x64,node18-linux-arm64,node18-linux-armv7,node18-macos-arm64,node18-macos-x64 --output dist/videoloop-server",
+    "build:windows": "pkg server.js --targets node18-win-x64 --output dist/videoloop-server-win-x64.exe",
+    "build:linux": "pkg server.js --targets node18-linux-x64,node18-linux-arm64,node18-linux-armv7 --output dist/videoloop-server-linux",
+    "build:macos": "pkg server.js --targets node18-macos-arm64,node18-macos-x64 --output dist/videoloop-server-macos",
+    "build:docker": "docker run --rm -v ${PWD}:/app -w /app node:18-bullseye bash -c \"npm install && npm install -g pkg && pkg server.js --targets node18-win-x64,node18-linux-x64,node18-linux-arm64,node18-linux-armv7,node18-macos-arm64,node18-macos-x64 --output dist/videoloop-server\"",
+    "clean": "rm -rf dist node_modules package-lock.json",
+    "test": "node server.js --test"
+  },
+  "dependencies": {
+    "cors": "^2.8.5",
+    "express": "^4.18.2"
+  },
+  "devDependencies": {
+    "nodemon": "^3.0.1",
+    "pkg": "^5.8.1"
+  },
+  "pkg": {
+    "scripts": [
+      "server.js"
+    ],
+    "assets": [
+      "public/**/*",
+      "node_modules/**/*"
+    ],
+    "targets": [
+      "node18-win-x64",
+      "node18-linux-x64",
+      "node18-linux-arm64",
+      "node18-linux-armv7",
+      "node18-macos-arm64",
+      "node18-macos-x64"
+    ],
+    "outputPath": "dist"
+  },
+  "keywords": [
+    "video",
+    "streaming",
+    "hls",
+    "youtube",
+    "torrent",
+    "ffmpeg"
+  ],
+  "author": "",
+  "license": "ISC",
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "os": [
+    "win32",
+    "linux",
+    "darwin"
+  ],
+  "cpu": [
+    "x64",
+    "arm64",
+    "arm"
+  ]
+}
