@@ -33,6 +33,20 @@ jobs:
             output: TorrStream-linux-arm64
             platform: linux
             arch: arm64
+          
+          # Linux ARMv7 (32-bit)
+          - os: ubuntu-latest
+            target: node18-linux-armv7
+            output: TorrStream-linux-armv7
+            platform: linux
+            arch: armv7
+          
+          # Linux ARM32 (armhf)
+          - os: ubuntu-latest
+            target: node18-linux-armhf
+            output: TorrStream-linux-armhf
+            platform: linux
+            arch: armhf
                                     
           # macOS ARM64 (Apple Silicon)
           - os: macos-latest
@@ -68,145 +82,6 @@ jobs:
         run: pkg server.js --targets ${{ matrix.target }} --output ${{ matrix.output }}
       
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: ${{ matrix.output }}
-          path: ${{ matrix.output }}
-          compression-level: 0
-
-  # Сборка для ARM32 (armv7) с использованием Docker на Ubuntu 20.04
-  build-arm32:
-    runs-on: ubuntu-20.04
-    strategy:
-      matrix:
-        include:
-          # ARMv7 сборка
-          - output: TorrStream-linux-armv7
-            container: arm32v7/node:16
-            target: node16-linux-armv7
-            arch_name: armv7
-            
-          # ARM32 сборка
-          - output: TorrStream-linux-arm32
-            container: arm32v7/node:16
-            target: node16-linux-armv7
-            arch_name: arm32
-
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-      
-      - name: Set up QEMU for ARM emulation
-        uses: docker/setup-qemu-action@v3
-        with:
-          platforms: arm
-      
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-      
-      - name: Install dependencies in ARM32 container
-        run: |
-          docker run --rm \
-            -v $(pwd):/app \
-            -w /app \
-            ${{ matrix.container }} \
-            sh -c "
-              echo '=== Installing dependencies for ${{ matrix.arch_name }} ===' && \
-              npm install && \
-              npm install -g pkg
-            "
-      
-      - name: Build executable for ${{ matrix.arch_name }}
-        run: |
-          docker run --rm \
-            -v $(pwd):/app \
-            -w /app \
-            ${{ matrix.container }} \
-            sh -c "
-              echo '=== Building for ${{ matrix.arch_name }} ===' && \
-              pkg server.js --targets ${{ matrix.target }} --output ${{ matrix.output }}
-            "
-      
-      - name: Verify executable
-        run: |
-          if [ -f "${{ matrix.output }}" ]; then
-            echo "✓ Executable ${{ matrix.output }} created successfully"
-            ls -lh ${{ matrix.output }}
-          else
-            echo "✗ Failed to create ${{ matrix.output }}"
-            exit 1
-          fi
-      
-      - name: Upload artifact for ${{ matrix.arch_name }}
-        uses: actions/upload-artifact@v4
-        with:
-          name: ${{ matrix.output }}
-          path: ${{ matrix.output }}
-          compression-level: 0
-
-  # Альтернативная сборка ARM32 без Docker (нативный кросс-компилятор)
-  build-arm32-native:
-    runs-on: ubuntu-20.04
-    strategy:
-      matrix:
-        include:
-          - output: TorrStream-linux-armv7-native
-            target: node16-linux-armv7
-            arch_name: armv7
-          - output: TorrStream-linux-arm32-native
-            target: node16-linux-armv7
-            arch_name: arm32
-    
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-      
-      - name: Setup Node.js 16 for ARM32
-        uses: actions/setup-node@v4
-        with:
-          node-version: '16'
-          cache: 'npm'
-      
-      - name: Install ARM32 cross-compilation dependencies
-        run: |
-          sudo dpkg --add-architecture armhf
-          sudo apt-get update
-          sudo apt-get install -y \
-            gcc-arm-linux-gnueabihf \
-            g++-arm-linux-gnueabihf \
-            libc6-dev-armhf-cross \
-            binutils-arm-linux-gnueabihf
-      
-      - name: Install project dependencies
-        run: npm install
-      
-      - name: Install pkg
-        run: npm install -g pkg
-      
-      - name: Set ARM32 environment variables
-        run: |
-          export CC=arm-linux-gnueabihf-gcc
-          export CXX=arm-linux-gnueabihf-g++
-          export PKG_CROSS_COMPILE=true
-      
-      - name: Build with pkg for ${{ matrix.arch_name }}
-        run: |
-          pkg server.js \
-            --targets ${{ matrix.target }} \
-            --output ${{ matrix.output }}
-      
-      - name: Verify executable
-        run: |
-          if [ -f "${{ matrix.output }}" ]; then
-            echo "✓ Executable ${{ matrix.output }} created successfully"
-            ls -lh ${{ matrix.output }}
-            file ${{ matrix.output }}
-          else
-            echo "✗ Failed to create ${{ matrix.output }}"
-            exit 1
-          fi
-      
-      - name: Upload artifact for ${{ matrix.arch_name }} (native)
         uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.output }}
