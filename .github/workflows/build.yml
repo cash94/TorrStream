@@ -26,12 +26,38 @@ jobs:
           - os: macos-latest
             node: '18'
             target: node18-macos-x64
-            output: videoloop-server-macos-x64
+            output: TorrStream-macos-x64
             
           - os: macos-latest
             node: '18'
             target: node18-macos-arm64
             output: TorrStream-macos-arm64
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+      
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          cache: 'npm'
+      
+      - name: Install dependencies
+        run: npm install
+      
+      - name: Install pkg
+        run: npm install -g pkg
+      
+      - name: Build with pkg
+        run: pkg . --targets ${{ matrix.target }} --output ${{ matrix.output }}
+      
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.output }}
+          path: ${{ matrix.output }}
+          compression-level: 0
 
   build-linux-arm64:
     runs-on: ubuntu-latest
@@ -64,29 +90,4 @@ jobs:
         with:
           name: TorrStream-linux-arm64
           path: TorrStream-linux-arm64
-
-  # Альтернативный вариант для ARM64 - использовать нативный раннер
-  build-linux-arm64-native:
-    runs-on: ubuntu-22.04-arm64  # GitHub ARM64 runner (бета)
-    steps:
-      - uses: actions/checkout@v4
-      
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: '18'
-      
-      - name: Install dependencies
-        run: npm install
-      
-      - name: Install pkg
-        run: npm install -g pkg
-      
-      - name: Build for ARM64
-        run: pkg . --targets node18-linux-arm64 --output TorrStream-linux-arm64
-      
-      - name: Upload artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: TorrStream-linux-arm64-native
-          path: TorrStream-linux-arm64
+          compression-level: 0
