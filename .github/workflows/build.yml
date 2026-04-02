@@ -13,50 +13,35 @@ jobs:
     strategy:
       matrix:
         include:
-          # Windows x64
           - os: windows-latest
+            node: '18'
             target: node18-win-x64
             output: TorrStream-windows-x64.exe
-            platform: windows
-            arch: x64
             
-          # Linux x64 (amd64)
           - os: ubuntu-latest
+            node: '18'
             target: node18-linux-x64
             output: TorrStream-linux-amd64
-            platform: linux
-            arch: x64
             
-          # Linux ARM64
-          - os: ubuntu-latest
-            target: node18-linux-arm64
-            output: TorrStream-linux-arm64
-            platform: linux
-            arch: arm64
-                                    
-          # macOS ARM64 (Apple Silicon)
           - os: macos-latest
+            node: '18'
+            target: node18-macos-x64
+            output: videoloop-server-macos-x64
+            
+          - os: macos-latest
+            node: '18'
             target: node18-macos-arm64
             output: TorrStream-macos-arm64
-            platform: macos
-            arch: arm64
-            
-          # macOS x64 (Intel)
-          - os: macos-latest
-            target: node18-macos-x64
-            output: TorrStream-macos-x64
-            platform: macos
-            arch: x64
 
+  build-linux-arm64:
+    runs-on: ubuntu-latest
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
       
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
           node-version: '18'
-          cache: 'npm'
       
       - name: Install dependencies
         run: npm install
@@ -64,12 +49,44 @@ jobs:
       - name: Install pkg
         run: npm install -g pkg
       
-      - name: Build with pkg
-        run: pkg server.js --targets ${{ matrix.target }} --output ${{ matrix.output }}
+      - name: Build for ARM64 using QEMU
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-user-static
+          docker run --rm -v $PWD:/app -w /app node:18-bullseye bash -c "
+            npm install && \
+            npm install -g pkg && \
+            pkg . --targets node18-linux-arm64 --output TorrStream-linux-arm64
+          "
       
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.output }}
-          path: ${{ matrix.output }}
-          compression-level: 0
+          name: TorrStream-linux-arm64
+          path: TorrStream-linux-arm64
+
+  # Альтернативный вариант для ARM64 - использовать нативный раннер
+  build-linux-arm64-native:
+    runs-on: ubuntu-22.04-arm64  # GitHub ARM64 runner (бета)
+    steps:
+      - uses: actions/checkout@v4
+      
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '18'
+      
+      - name: Install dependencies
+        run: npm install
+      
+      - name: Install pkg
+        run: npm install -g pkg
+      
+      - name: Build for ARM64
+        run: pkg . --targets node18-linux-arm64 --output TorrStream-linux-arm64
+      
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: TorrStream-linux-arm64-native
+          path: TorrStream-linux-arm64
