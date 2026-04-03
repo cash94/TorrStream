@@ -1448,9 +1448,9 @@ async function createHLSStream(inputUrl, streamId, startTime = null, torrServerU
   }
 
   ffmpegArgs.push(
-    '-analyzeduration', '16M',
-    '-probesize', '32M',
-    '-readrate', '1.20',
+    '-analyzeduration', '500000',
+    '-probesize', '1000000',
+    '-readrate', '1.07',
     '-fflags', '+genpts+igndts',
     '-i', inputUrl
   );
