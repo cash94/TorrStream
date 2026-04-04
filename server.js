@@ -578,19 +578,46 @@ function killFfmpegProcess(process, streamId) {
 // Очистка старых потоков
 setInterval(() => {
   const now = Date.now();
-  fs.readdir(HLS_DIR, (err, files) => {
-    if (err) return;
-    files.forEach(file => {
-      const filePath = path.join(HLS_DIR, file);
-      fs.stat(filePath, (err, stats) => {
-        if (err) return;
-        if (now - stats.mtimeMs > 3600000) {
-          fs.rm(filePath, { recursive: true, force: true }, () => { });
-        }
+
+  // Очистка активных потоков по таймауту
+  for (const [streamId, stream] of activeStreams.entries()) {
+    const lastActivity = stream.lastActivity || stream.startTime;
+    const inactiveTime = now - lastActivity;
+
+    // Если поток неактивен более 2 минут - убиваем
+    if (inactiveTime > 2 * 60 * 1000) {
+      console.log(`🧹 [${streamId}] Автоочистка неактивного потока (неактивен ${Math.floor(inactiveTime / 1000)}с)`);
+
+      if (stream.process && !stream.process.killed) {
+        stream.process.kill('SIGTERM');
+      }
+
+      // Удаляем директорию
+      if (stream.outputDir && fs.existsSync(stream.outputDir)) {
+        fs.rm(stream.outputDir, { recursive: true, force: true }, () => { });
+      }
+
+      activeStreams.delete(streamId);
+    }
+  }
+
+  // Очистка старых директорий на диске
+  if (fs.existsSync(HLS_DIR)) {
+    fs.readdir(HLS_DIR, (err, files) => {
+      if (err) return;
+      files.forEach(file => {
+        const filePath = path.join(HLS_DIR, file);
+        fs.stat(filePath, (err, stats) => {
+          if (err) return;
+          // Удаляем если старше 10 минут (вдруг остались)
+          if (now - stats.mtimeMs > 10 * 60 * 1000) {
+            fs.rm(filePath, { recursive: true, force: true }, () => { });
+          }
+        });
       });
     });
-  });
-}, 3600000);
+  }
+}, 30000); // Каждые 30 секунд
 
 // ============ ФУНКЦИИ ДЛЯ YOUTUBE (YT-DLP) ============
 
@@ -2143,6 +2170,10 @@ app.post('/hls/stream/seek', async (req, res) => {
 
 app.get('/hls/:streamId/:file', (req, res) => {
   const { streamId, file } = req.params;
+  const stream = activeStreams.get(streamId);
+  if (stream) {
+    stream.lastActivity = Date.now();
+  }
   const clientId = getClientId(req);
   const filePath = path.join(HLS_DIR, streamId, file);
 
