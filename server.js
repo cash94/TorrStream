@@ -809,6 +809,7 @@ async function createYoutubeHLSStream(youtubeUrl, streamId, startTime = null, qu
           playlistPath,
           initPath,
           startTime: Date.now(),
+          lastActivity: Date.now(),
           clients: new Set(),
           videoInfo: {
             codec: 'h264'
@@ -1565,6 +1566,7 @@ async function createHLSStream(inputUrl, streamId, startTime = null, torrServerU
           playlistPath,
           initPath,
           startTime: Date.now(),
+          lastActivity: Date.now(),
           clients: new Set(),
           videoInfo,
           duration: adjustedDuration,
