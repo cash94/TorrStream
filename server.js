@@ -1,4 +1,4 @@
-const version = 'TorrStream.1.0.21';
+const version = 'TorrStream.1.0.22';
 const express = require('express');
 const cors = require('cors');
 const { spawn } = require('child_process');
@@ -2309,10 +2309,10 @@ async function createHLSStream(inputUrl, streamId, startTime = null, torrServerU
   }
 
   ffmpegArgs.push(
-    '-analyzeduration', '2000000',
-    '-probesize', '4000000',
-    '-readrate', '1.07',
-    '-fflags', '+genpts+igndts+discardcorrupt',
+    '-analyzeduration', '1000000',  // 1 секунда (экономия ~2-3 сек)
+    '-probesize', '2000000',
+    '-readrate', '1.5',
+    '-fflags', '+genpts+discardcorrupt',
     '-reconnect', '1',
     '-reconnect_streamed', '1',
     '-reconnect_delay_max', '5',
@@ -2329,14 +2329,15 @@ async function createHLSStream(inputUrl, streamId, startTime = null, torrServerU
     '-threads', '0',
     '-codec:v:0', 'copy',
     ...audioMapping.codecArgs,
+    '-movflags', '+faststart',
     '-start_at_zero',
     '-copyts',
     '-avoid_negative_ts', 'disabled',
-    '-max_muxing_queue_size', '128',
+    '-max_muxing_queue_size', '1024',
     '-f', 'hls',
     '-max_delay', '2000000',
     '-hls_time', '4',
-    '-hls_init_time', '2',
+    '-hls_init_time', '1',
     '-hls_segment_type', 'fmp4',
     '-hls_fmp4_init_filename', 'init.mp4',
     '-start_number', '0',
@@ -2397,7 +2398,7 @@ async function createHLSStream(inputUrl, streamId, startTime = null, torrServerU
           console.log(`[${streamId}] 📊 Сегмент #${stream.segmentCount}, всего в директории: ${currentCount}`);
 
           // === ЛОГИКА УПРАВЛЕНИЯ БУФЕРОМ ===
-          const MAX_SEGMENTS = 20;
+          const MAX_SEGMENTS = 22;
 
           // Если сегментов больше или равно 30 - ставим на паузу
           if (currentCount >= MAX_SEGMENTS && stream && !stream.clearPaused && !stream.isPaused) {
