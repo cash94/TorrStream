@@ -1,4 +1,4 @@
-const version = 'TorrStream.1.0.22';
+const version = 'TorrStream.1.0.23';
 const express = require('express');
 const cors = require('cors');
 const { spawn } = require('child_process');
@@ -894,44 +894,71 @@ setInterval(() => {
     const lastActivity = stream.lastActivity || stream.startTime;
     const inactiveTime = now - lastActivity;
 
-    // Если поток неактивен более 50 секунд - убиваем
+    // Если поток неактивен более 40 секунд - убиваем
     if (inactiveTime > 40 * 1000) {
       console.log(`🧹 [${streamId}] Автоочистка неактивного потока (неактивен ${Math.floor(inactiveTime / 1000)}с)`);
 
-      if (stream.process) { // && !stream.process.killed) {
+      if (stream.process) {
         stream.process.kill('SIGTERM');
       }
 
       // Удаляем директорию
       if (stream.outputDir) {
-        fs.access(stream.outputDir, (err) => {
-          if (!err) {
-            fs.rm(stream.outputDir, { recursive: true, force: true }, () => { });
-          }
+        fs.rm(stream.outputDir, { recursive: true, force: true }, (err) => {
+          if (err) console.error(`❌ Ошибка удаления ${streamId}:`, err);
         });
       }
 
       activeStreams.delete(streamId);
     }
   }
-
-  // // Очистка старых директорий на диске
-  // if (fs.existsSync(HLS_DIR)) {
-  //   fs.readdir(HLS_DIR, (err, files) => {
-  //     if (err) return;
-  //     files.forEach(file => {
-  //       const filePath = path.join(HLS_DIR, file);
-  //       fs.stat(filePath, (err, stats) => {
-  //         if (err) return;
-  //         // Удаляем если старше 10 минут (вдруг остались)
-  //         if (now - stats.mtimeMs > 1 * 60 * 1000) {
-  //           fs.rm(filePath, { recursive: true, force: true }, () => { });
-  //         }
-  //       });
-  //     });
-  //   });
-  // }
 }, 30000); // Каждые 30 секунд
+
+// Очистка orphan-директорий (которые остались без потока в activeStreams)
+setInterval(() => {
+  if (!fs.existsSync(HLS_DIR)) return;
+
+  const now = Date.now();
+
+  fs.readdir(HLS_DIR, (err, files) => {
+    if (err) return;
+
+    files.forEach(file => {
+      const filePath = path.join(HLS_DIR, file);
+
+      try {
+        const stat = fs.statSync(filePath);
+        if (!stat.isDirectory()) return;
+
+        const stream = activeStreams.get(file);
+
+        // Если нет в activeStreams - удаляем (orphan директория)
+        if (!stream) {
+          console.log(`🧹 [${file}] Удаление orphan-директории`);
+          fs.rm(filePath, { recursive: true, force: true }, () => { });
+        }
+        // Если есть в activeStreams, но неактивен более 40 секунд - тоже удаляем
+        else {
+          const lastActivity = stream.lastActivity || stream.startTime;
+          const inactiveTime = now - lastActivity;
+
+          if (inactiveTime > 40 * 1000) {
+            console.log(`🧹 [${file}] Удаление неактивной директории (${Math.floor(inactiveTime / 1000)}с)`);
+
+            if (stream.process) {
+              stream.process.kill('SIGTERM');
+            }
+            activeStreams.delete(file);
+            fs.rm(filePath, { recursive: true, force: true }, () => { });
+          }
+        }
+
+      } catch (e) {
+        // Игнорируем ошибки
+      }
+    });
+  });
+}, 30000);
 
 // ============ ФУНКЦИИ ДЛЯ YOUTUBE (YT-DLP) ============
 
