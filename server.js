@@ -1,4 +1,4 @@
-const version = 'TorrStream.1.0.23';
+const version = 'TorrStream.1.0.24';
 const express = require('express');
 const cors = require('cors');
 const { spawn } = require('child_process');
@@ -11,6 +11,7 @@ const os = require('os');
 const zlib = require('zlib');
 const windowsPause = require('./windows-pause.js');
 const AdmZip = require('adm-zip');
+const compression = require('compression');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -82,7 +83,7 @@ if (isWindows) {
 const HOME_DIR = os.homedir();
 const APP_DIR = path.join(HOME_DIR, '.videoloop-server');
 const CACHE_DIR = path.join(APP_DIR, 'cache');
-const HLS_DIR = path.join(APP_DIR, 'hls');
+//const HLS_DIR = path.join(APP_DIR, 'hls');
 const CATALOG_DIR = path.join(APP_DIR, 'catalog');
 const FILE_INFO_CACHE_DIR = path.join(APP_DIR, 'fileInfoCache');
 const CLIENTS_DIR = path.join(APP_DIR, 'clients');
@@ -92,6 +93,89 @@ const HISTORY_DIR = path.join(APP_DIR, 'history');
 const SYNC_DIR = path.join(APP_DIR, 'sync');
 const TMDB_CACHE_DIR = path.join(APP_DIR, 'tmdbCache');
 const TMDB_DETAIL_CACHE_DIR = path.join(APP_DIR, 'tmdbCacheDetails');
+
+async function createMacOsRamDisk() {
+  const RAMDISK_NAME = 'VidaaRAMDisk';
+  const RAMDISK_PATH = `/Volumes/${RAMDISK_NAME}`;
+
+  // Проверяем, существует ли уже RAM-диск
+  if (fs.existsSync(RAMDISK_PATH)) {
+    console.log(`⚡ RAM-диск уже существует: ${RAMDISK_PATH}`);
+    return RAMDISK_PATH;
+  }
+
+  // Пробуем использовать готовый скрипт, если он существует
+  const scriptPath = '/opt/Vidaa/create-ramdisk.sh';
+  if (fs.existsSync(scriptPath)) {
+    try {
+      console.log(`🔧 Запуск скрипта создания RAM-диска: ${scriptPath}`);
+      const { execSync } = require('child_process');
+      execSync(`bash "${scriptPath}"`, { stdio: 'ignore', timeout: 10000 });
+
+      // Проверяем, создался ли RAM-диск
+      if (fs.existsSync(RAMDISK_PATH)) {
+        console.log(`✅ RAM-диск создан через скрипт: ${RAMDISK_PATH}`);
+        return RAMDISK_PATH;
+      }
+    } catch (e) {
+      console.warn(`⚠️ Скрипт создания RAM-диска не сработал: ${e.message}`);
+    }
+  }
+
+  return null;
+}
+
+let HLS_DIR;
+
+if (isWindows) {
+  // Windows: проверяем RAM-диск на R:
+  const ramDiskPath = 'R:\\TorrStreamHLS';
+  if (fs.existsSync('R:\\')) {
+    if (!fs.existsSync(ramDiskPath)) {
+      fs.mkdirSync(ramDiskPath, { recursive: true });
+    }
+    HLS_DIR = ramDiskPath;
+    console.log(`⚡ HLS использует RAM-диск: ${HLS_DIR}`);
+  } else {
+    HLS_DIR = path.join(APP_DIR, 'hls');
+    console.log(`💾 RAM-диск не найден, HLS использует обычный диск: ${HLS_DIR}`);
+  }
+} else if (isMac) {
+  // macOS: проверяем /Volumes/VidaaRAMDisk
+  const macRamDiskPath = '/Volumes/VidaaRAMDisk';
+
+  if (fs.existsSync(macRamDiskPath)) {
+    HLS_DIR = macRamDiskPath;
+    console.log(`⚡ HLS использует RAM-диск: ${HLS_DIR}`);
+  } else {
+    // Пытаемся создать RAM-диск автоматически
+    console.log('🔍 RAM-диск не найден, пытаемся создать автоматически...');
+    createMacOsRamDisk().then(ramPath => {
+      if (ramPath && fs.existsSync(ramPath)) {
+        HLS_DIR = ramPath;
+        console.log(`⚡ HLS переключен на RAM-диск: ${HLS_DIR}`);
+      } else {
+        console.log(`💾 Не удалось создать RAM-диск, HLS использует обычный диск: ${HLS_DIR}`);
+      }
+    }).catch(e => {
+      console.error(`❌ Ошибка создания RAM-диска: ${e.message}`);
+    });
+
+    // По умолчанию используем обычную папку (пока RAM-диск создается в фоне)
+    HLS_DIR = path.join(APP_DIR, 'hls');
+    console.log(`💾 Временно используется: ${HLS_DIR}`);
+  }
+} else {
+  // Linux: используем tmpfs если примонтирован, иначе обычную папку
+  const linuxTmpfsPath = '/mnt/hls-ram';
+  if (fs.existsSync(linuxTmpfsPath)) {
+    HLS_DIR = linuxTmpfsPath;
+    console.log(`⚡ HLS использует tmpfs: ${HLS_DIR}`);
+  } else {
+    HLS_DIR = path.join(APP_DIR, 'hls');
+    console.log(`💾 tmpfs не найден, HLS использует обычный диск: ${HLS_DIR}`);
+  }
+}
 
 // Создаем основные директории при запуске
 if (!fs.existsSync(APP_DIR)) fs.mkdirSync(APP_DIR, { recursive: true });
@@ -106,6 +190,10 @@ if (!fs.existsSync(HISTORY_DIR)) fs.mkdirSync(HISTORY_DIR, { recursive: true });
 if (!fs.existsSync(SYNC_DIR)) fs.mkdirSync(SYNC_DIR, { recursive: true });
 if (!fs.existsSync(TMDB_CACHE_DIR)) fs.mkdirSync(TMDB_CACHE_DIR, { recursive: true });
 if (!fs.existsSync(TMDB_DETAIL_CACHE_DIR)) fs.mkdirSync(TMDB_DETAIL_CACHE_DIR, { recursive: true });
+
+const catalogsCache = new Map();
+const tmdbCache = new Map();
+const tmdbDetailCache = new Map();
 
 // Функция получения клиента из кэша
 function getClientFromCache(clientId) {
@@ -655,7 +743,34 @@ async function updateAllCatalogs() {
   }
 
   console.log(`📊 Результат обновления каталогов: +${results.success.length}, -${results.failed.length}`);
+  console.log('🔄 Обновление каталогов в RAM...');
+  for (const name of results.success) {
+    loadCatalogToRAM(name);
+  }
   return results;
+}
+
+function loadCatalogToRAM(name) {
+  const filePath = path.join(CATALOG_DIR, `${name}.json`);
+  try {
+    if (fs.existsSync(filePath)) {
+      const data = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+      catalogsCache.set(name, data);
+      console.log(`🧠 Каталог ${name} загружен в RAM (${data.items ? data.items.length : 0} элементов)`);
+    }
+  } catch (e) {
+    console.error(`❌ Ошибка загрузки каталога ${name} в RAM:`, e.message);
+  }
+}
+
+// Функция получения из кэша (с фолбэком на диск, если в RAM нет)
+function getCatalogFromRAM(name) {
+  if (catalogsCache.has(name)) {
+    return catalogsCache.get(name);
+  }
+  // Если вдруг нет в RAM, пробуем загрузить
+  loadCatalogToRAM(name);
+  return catalogsCache.get(name) || null;
 }
 
 // Функция для проверки и загрузки каталогов при старте
@@ -680,16 +795,203 @@ async function initializeCatalogs() {
     //await new Promise(resolve => setTimeout(resolve, 500));
     //}
   }
+
+  console.log('🧠 Загружаем каталоги в оперативную память...');
+  for (const name of Object.keys(CATALOG_SOURCES)) {
+    loadCatalogToRAM(name);
+  }
+
   // дополнить кэш TMDB
+  console.log('🧠 Загружаем существующий TMDB кэш в RAM...');
+  loadTmdbBasicToRAM();
+  loadTmdbDetailsToRAM();
+
+  // Запускаем фоновое скачивание и обновление архивов
   downloadAndExtractTmdbCache();
   downloadAndExtractTmdbCacheDetails();
+}
+
+// Загрузка только БАЗОВОГО кэша TMDB в RAM
+async function loadTmdbBasicToRAM() {
+  try {
+    if (!fs.existsSync(TMDB_CACHE_DIR)) return;
+    const files = await fs.promises.readdir(TMDB_CACHE_DIR);
+    const jsonFiles = files.filter(f => f.endsWith('.json'));
+
+    const CHUNK_SIZE = 100; // Обрабатываем по 100 файлов за раз
+    let loaded = 0;
+
+    for (let i = 0; i < jsonFiles.length; i += CHUNK_SIZE) {
+      const chunk = jsonFiles.slice(i, i + CHUNK_SIZE);
+
+      // Параллельно читаем чанк из 100 файлов
+      await Promise.all(chunk.map(async (file) => {
+        try {
+          const filePath = path.join(TMDB_CACHE_DIR, file);
+          const content = await fs.promises.readFile(filePath, 'utf8');
+          const data = JSON.parse(content);
+          const key = file.replace('.json', '');
+          tmdbCache.set(key, data.data || data);
+          loaded++;
+        } catch (e) { /* Игнорируем битые файлы */ }
+      }));
+
+      // ⚡ КЛЮЧЕВОЙ МОМЕНТ: Отдаем управление Event Loop'у
+      // Это позволяет серверу обрабатывать запросы между чанками!
+      await new Promise(resolve => setImmediate(resolve));
+    }
+
+    console.log(`   ✅ TMDB базовый кэш: загружено ${loaded} записей (асинхронно)`);
+  } catch (e) {
+    console.error('   ❌ Ошибка загрузки TMDB базового кэша:', e.message);
+  }
+}
+
+// Загрузка только ДЕТАЛЬНОГО кэша TMDB в RAM (асинхронно, чанками)
+async function loadTmdbDetailsToRAM() {
+  try {
+    if (!fs.existsSync(TMDB_DETAIL_CACHE_DIR)) return;
+    const files = await fs.promises.readdir(TMDB_DETAIL_CACHE_DIR);
+    const jsonFiles = files.filter(f => f.endsWith('.json'));
+
+    const CHUNK_SIZE = 100;
+    let loaded = 0;
+
+    for (let i = 0; i < jsonFiles.length; i += CHUNK_SIZE) {
+      const chunk = jsonFiles.slice(i, i + CHUNK_SIZE);
+
+      await Promise.all(chunk.map(async (file) => {
+        try {
+          const filePath = path.join(TMDB_DETAIL_CACHE_DIR, file);
+          const content = await fs.promises.readFile(filePath, 'utf8');
+          const data = JSON.parse(content);
+          const key = file.replace('.json', '');
+          tmdbDetailCache.set(key, data);
+          loaded++;
+        } catch (e) { /* Игнорируем битые файлы */ }
+      }));
+
+      await new Promise(resolve => setImmediate(resolve));
+    }
+
+    console.log(`   ✅ TMDB детальный кэш: загружено ${loaded} записей (асинхронно)`);
+  } catch (e) {
+    console.error('   ❌ Ошибка загрузки TMDB детального кэша:', e.message);
+  }
+}
+
+// Загрузка всех TMDB файлов в оперативную память
+function loadTmdbToRAM() {
+  console.log('🧠 Загрузка TMDB кэша в оперативную память...');
+  let loadedBase = 0;
+  let loadedDetail = 0;
+
+  // Загружаем базовый кэш
+  try {
+    if (fs.existsSync(TMDB_CACHE_DIR)) {
+      const files = fs.readdirSync(TMDB_CACHE_DIR);
+      for (const file of files) {
+        if (file.endsWith('.json')) {
+          const key = file.replace('.json', '');
+          // Пропускаем, если уже в памяти
+          if (tmdbCache.has(key)) continue;
+
+          try {
+            const filePath = path.join(TMDB_CACHE_DIR, file);
+            const data = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+            tmdbCache.set(key, data.data || data);
+            loadedBase++;
+          } catch (e) { }
+        }
+      }
+      console.log(`   ✅ TMDB базовый кэш: загружено ${loadedBase} новых записей (всего в RAM: ${tmdbCache.size})`);
+    }
+  } catch (e) {
+    console.error('   ❌ Ошибка загрузки TMDB кэша:', e.message);
+  }
+
+  // Загружаем детальный кэш
+  try {
+    if (fs.existsSync(TMDB_DETAIL_CACHE_DIR)) {
+      const files = fs.readdirSync(TMDB_DETAIL_CACHE_DIR);
+      for (const file of files) {
+        if (file.endsWith('.json')) {
+          const key = file.replace('.json', '');
+          // Пропускаем, если уже в памяти
+          if (tmdbDetailCache.has(key)) continue;
+
+          try {
+            const filePath = path.join(TMDB_DETAIL_CACHE_DIR, file);
+            const data = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+            tmdbDetailCache.set(key, data);
+            loadedDetail++;
+          } catch (e) { }
+        }
+      }
+      console.log(`   ✅ TMDB детальный кэш: загружено ${loadedDetail} новых записей (всего в RAM: ${tmdbDetailCache.size})`);
+    }
+  } catch (e) {
+    console.error('   ❌ Ошибка загрузки TMDB деталей:', e.message);
+  }
+}
+
+// Сохранение одной записи TMDB в RAM (вызывается при новых запросах)
+function saveTmdbToRAM(mediaType, id, data, isDetail = false) {
+  const key = `${mediaType}_${id}`;
+  if (isDetail) {
+    tmdbDetailCache.set(key, data);
+  } else {
+    tmdbCache.set(key, data);
+  }
+}
+
+// Получение из RAM
+function getTmdbFromRAM(mediaType, id, isDetail = false) {
+  const key = `${mediaType}_${id}`;
+  if (isDetail) {
+    return tmdbDetailCache.get(key) || null;
+  }
+  return tmdbCache.get(key) || null;
+}
+
+function extractZipAsync(zipPath, extractTo) {
+  return new Promise((resolve, reject) => {
+    const { exec } = require('child_process');
+
+    let command;
+    if (isWindows) {
+      // Windows: используем tar (встроен в Windows 10+) или PowerShell
+      // tar -xf "archive.zip" -C "destination"
+      command = `tar -xf "${zipPath}" -C "${extractTo}"`;
+    } else {
+      // Linux/macOS: используем unzip
+      command = `unzip -o "${zipPath}" -d "${extractTo}"`;
+    }
+
+    console.log(`   📦 Распаковка (асинхронно): ${command}`);
+
+    exec(command, { timeout: 60000 }, (error, stdout, stderr) => {
+      if (error) {
+        // Если системная утилита не найдена, fallback на AdmZip (синхронно, но с предупреждением)
+        console.warn('⚠️ Системная утилита не найдена, используем AdmZip (может подвиснуть)...');
+        try {
+          const zip = new AdmZip(zipPath);
+          zip.extractAllTo(extractTo, true);
+          resolve();
+        } catch (e) {
+          reject(new Error(`Ошибка распаковки: ${e.message}`));
+        }
+        return;
+      }
+      resolve();
+    });
+  });
 }
 
 // Функция для загрузки и распаковки TMDB кэша
 async function downloadAndExtractTmdbCache() {
   const ZIP_URL = 'https://cash94.github.io/msx/cache/tmdbCache.json';
   const tempZip = path.join(APP_DIR, 'tmdbCache.zip');
-
   console.log('📥 Скачивание ZIP-архива TMDB кэша...');
 
   return new Promise((resolve, reject) => {
@@ -703,14 +1005,22 @@ async function downloadAndExtractTmdbCache() {
       const fileStream = fs.createWriteStream(tempZip);
       res.pipe(fileStream);
 
-      fileStream.on('finish', () => {
+      fileStream.on('finish', async () => {
         fileStream.close();
-        console.log('📦 Распаковка ZIP...');
+        console.log('📦 Распаковка ZIP (асинхронно, сервер НЕ подвисает)...');
+
         try {
-          const zip = new AdmZip(tempZip);
-          zip.extractAllTo(TMDB_CACHE_DIR, true);
-          fs.unlinkSync(tempZip);
+          // Асинхронная распаковка через системную утилиту
+          await extractZipAsync(tempZip, TMDB_CACHE_DIR);
+
+          // Удаляем временный ZIP
+          try { fs.unlinkSync(tempZip); } catch (e) { }
+
           console.log(`✅ ZIP распакован в ${TMDB_CACHE_DIR}`);
+
+          // 🧠 Загружаем распакованные данные в RAM
+          loadTmdbBasicToRAM();
+
           resolve({ success: true });
         } catch (err) {
           reject(new Error(`Ошибка распаковки: ${err.message}`));
@@ -721,18 +1031,17 @@ async function downloadAndExtractTmdbCache() {
     });
 
     req.on('error', reject);
-    req.setTimeout(30000, () => {
+    req.setTimeout(60000, () => {
       req.destroy();
       reject(new Error('Таймаут загрузки'));
     });
   });
 }
 
-// Функция для загрузки и распаковки TMDB кэша
+// Функция для загрузки и распаковки TMDB кэша деталей (АСИНХРОННАЯ)
 async function downloadAndExtractTmdbCacheDetails() {
   const ZIP_URL = 'http://vidaa.hnar.online/cachedetails.json';
   const tempZip = path.join(APP_DIR, 'tmdbCacheDetails.zip');
-
   console.log('📥 Скачивание ZIP-архива TMDB кэша деталей...');
 
   return new Promise((resolve, reject) => {
@@ -746,14 +1055,20 @@ async function downloadAndExtractTmdbCacheDetails() {
       const fileStream = fs.createWriteStream(tempZip);
       res.pipe(fileStream);
 
-      fileStream.on('finish', () => {
+      fileStream.on('finish', async () => {
         fileStream.close();
-        console.log('📦 Распаковка ZIP...');
+        console.log('📦 Распаковка ZIP деталей (асинхронно)...');
+
         try {
-          const zip = new AdmZip(tempZip);
-          zip.extractAllTo(TMDB_DETAIL_CACHE_DIR, true);
-          fs.unlinkSync(tempZip);
-          console.log(`✅ ZIP распакован в ${TMDB_DETAIL_CACHE_DIR}`);
+          await extractZipAsync(tempZip, TMDB_DETAIL_CACHE_DIR);
+
+          try { fs.unlinkSync(tempZip); } catch (e) { }
+
+          console.log(`✅ ZIP деталей распакован в ${TMDB_DETAIL_CACHE_DIR}`);
+
+          // 🧠 Перезагружаем RAM после распаковки деталей
+          loadTmdbDetailsToRAM();
+
           resolve({ success: true });
         } catch (err) {
           reject(new Error(`Ошибка распаковки: ${err.message}`));
@@ -764,7 +1079,7 @@ async function downloadAndExtractTmdbCacheDetails() {
     });
 
     req.on('error', reject);
-    req.setTimeout(30000, () => {
+    req.setTimeout(60000, () => {
       req.destroy();
       reject(new Error('Таймаут загрузки'));
     });
@@ -871,17 +1186,22 @@ function cleanupStreamDir(streamId, outputDir) {
 
 function killFfmpegProcess(process, streamId) {
   return new Promise((resolve) => {
-    if (!process) {
-      resolve();
-      return;
+    if (!process) return resolve();
+
+    // 1. БУДИМ процесс, если он на паузе (SIGSTOP) в Linux
+    if (!isWindows) {
+      try { process.kill('SIGCONT'); } catch (e) { /* Игнорируем, если уже мертв */ }
+    } else if (isWindows && windowsPause) {
+      const stream = activeStreams.get(streamId);
+      if (stream && stream.isPaused) {
+        windowsPause.resume(process.pid).catch(() => { });
+      }
     }
 
     console.log(`[${streamId}] Принудительное завершение FFmpeg (SIGKILL)`);
-    process.kill('SIGKILL'); // SIGKILL убьет даже приостановленный процесс
+    try { process.kill('SIGKILL'); } catch (e) { }
 
-    setTimeout(() => {
-      resolve();
-    }, 100);
+    setTimeout(resolve, 100);
   });
 }
 
@@ -899,7 +1219,7 @@ setInterval(() => {
       console.log(`🧹 [${streamId}] Автоочистка неактивного потока (неактивен ${Math.floor(inactiveTime / 1000)}с)`);
 
       if (stream.process) {
-        stream.process.kill('SIGTERM');
+        killFfmpegProcess(stream.process, streamId);
       }
 
       // Удаляем директорию
@@ -946,7 +1266,7 @@ setInterval(() => {
             console.log(`🧹 [${file}] Удаление неактивной директории (${Math.floor(inactiveTime / 1000)}с)`);
 
             if (stream.process) {
-              stream.process.kill('SIGTERM');
+              killFfmpegProcess(stream.process, streamId); // ✅ Разбудит и убьет
             }
             activeStreams.delete(file);
             fs.rm(filePath, { recursive: true, force: true }, () => { });
@@ -1296,26 +1616,31 @@ async function createYoutubeHLSStream(youtubeUrl, streamId, startTime = null, qu
 
 // Функция получения данных TMDB из кэша
 function getTmdbFromCache(mediaType, id) {
-  const cacheKey = `${mediaType}_${id}`;
-  const cachePath = path.join(TMDB_CACHE_DIR, `${cacheKey}.json`);
+  const key = `${mediaType}_${id}`;
 
+  // Сначала ищем в RAM (мгновенно!)
+  if (tmdbCache.has(key)) {
+    console.log(`📦 Используем кэш из RAM для TMDB: ${mediaType}/${id}`);
+    return tmdbCache.get(key);
+  }
+
+  // Fallback: если в RAM нет, пробуем прочитать с диска
+  const cachePath = path.join(TMDB_CACHE_DIR, `${key}.json`);
   try {
     if (fs.existsSync(cachePath)) {
       const data = JSON.parse(fs.readFileSync(cachePath, 'utf8'));
-      // Проверяем, не устарел ли кэш (например, 7 дней)
-      const cacheAge = Date.now() - data.timestamp;
-      const MAX_CACHE_AGE = 7 * 24 * 60 * 60 * 1000; // 7 дней
+      const cacheAge = Date.now() - (data.timestamp || 0);
+      const MAX_CACHE_AGE = 7 * 24 * 60 * 60 * 1000;
 
       if (cacheAge < MAX_CACHE_AGE) {
-        console.log(`📦 Используем кэш для TMDB: ${mediaType}/${id}`);
-        return data.data;
-      } else {
-        console.log(`⏰ Кэш для TMDB ${mediaType}/${id} устарел, обновляем...`);
-        return null;
+        console.log(`📦 Используем кэш с диска для TMDB: ${mediaType}/${id}`);
+        // Сохраняем в RAM для будущих запросов
+        tmdbCache.set(key, data.data || data);
+        return data.data || data;
       }
     }
   } catch (e) {
-    console.error(`Ошибка чтения кэша TMDB ${cacheKey}:`, e.message);
+    console.error(`Ошибка чтения кэша TMDB ${key}:`, e.message);
   }
   return null;
 }
@@ -1323,30 +1648,40 @@ function getTmdbFromCache(mediaType, id) {
 
 // Функция получения данных TMDB из кэша
 function getTmdbFromCacheDetail(mediaType, id) {
-  const cacheKey = `${mediaType}_${id}`;
-  const cachePath = path.join(TMDB_DETAIL_CACHE_DIR, `${cacheKey}.json`);
+  const key = `${mediaType}_${id}`;
 
+  // Сначала ищем в RAM
+  if (tmdbDetailCache.has(key)) {
+    console.log(`📦 Используем детали из RAM для TMDB: ${mediaType}/${id}`);
+    return tmdbDetailCache.get(key);
+  }
+
+  // Fallback на диск
+  const cachePath = path.join(TMDB_DETAIL_CACHE_DIR, `${key}.json`);
   try {
     if (fs.existsSync(cachePath)) {
       const data = JSON.parse(fs.readFileSync(cachePath, 'utf8'));
-      console.log(`📦 Используем кэш для TMDB: ${mediaType}/${id}`);
+      console.log(`📦 Используем детали с диска для TMDB: ${mediaType}/${id}`);
+      // Сохраняем в RAM
+      tmdbDetailCache.set(key, data);
       return data;
-    } else {
-      console.log(`⏰ Кэш для TMDB ${mediaType}/${id} устарел, обновляем...`);
-      return null;
     }
   } catch (e) {
-    console.error(`Ошибка чтения кэша TMDB ${cacheKey}:`, e.message);
+    console.error(`Ошибка чтения кэша TMDB ${key}:`, e.message);
   }
   return null;
 }
 
 // Функция сохранения данных TMDB в кэш
 function saveTmdbToCache(mediaType, id, data) {
-  const cacheKey = `${mediaType}_${id}`;
-  const cachePath = path.join(TMDB_CACHE_DIR, `${cacheKey}.json`);
-  const tempPath = cachePath + '.tmp';
+  const key = `${mediaType}_${id}`;
 
+  // 1. Сохраняем в RAM (мгновенно)
+  tmdbCache.set(key, data);
+
+  // 2. Сохраняем на диск (асинхронно, не блокируя)
+  const cachePath = path.join(TMDB_CACHE_DIR, `${key}.json`);
+  const tempPath = cachePath + '.tmp';
   const cacheData = {
     data: data,
     timestamp: Date.now(),
@@ -1357,9 +1692,9 @@ function saveTmdbToCache(mediaType, id, data) {
   try {
     fs.writeFileSync(tempPath, JSON.stringify(cacheData, null, 2));
     fs.renameSync(tempPath, cachePath);
-    console.log(`💾 Сохранен кэш для TMDB: ${mediaType}/${id}`);
+    console.log(`💾 Сохранен кэш TMDB (RAM + диск): ${mediaType}/${id}`);
   } catch (e) {
-    console.error(`Ошибка сохранения кэша TMDB ${cacheKey}:`, e.message);
+    console.error(`Ошибка сохранения кэша TMDB ${key}:`, e.message);
   }
 }
 
@@ -1512,6 +1847,7 @@ app.use((req, res, next) => {
   next();
 });
 app.use(express.json());
+app.use(compression());
 app.use(express.static('public'));
 app.use('/hls', express.static(HLS_DIR));
 
@@ -1554,155 +1890,67 @@ app.get('/api/catalogs', (req, res) => {
 // Получить конкретный каталог по имени
 app.get('/api/catalog/:name', (req, res) => {
   const { name } = req.params;
+  if (!CATALOG_SOURCES[name]) return res.status(404).json({ success: false, error: 'Каталог не найден' });
 
-  if (!CATALOG_SOURCES[name]) {
-    return res.status(404).json({
-      success: false,
-      error: 'Каталог не найден'
-    });
-  }
+  const jsonData = getCatalogFromRAM(name);
+  if (!jsonData) return res.status(404).json({ success: false, error: 'Файл каталога не найден' });
 
   const filePath = path.join(CATALOG_DIR, `${name}.json`);
+  let mtimeMs = Date.now();
+  try { mtimeMs = fs.statSync(filePath).mtimeMs; } catch (e) { }
 
-  if (!fs.existsSync(filePath)) {
-    return res.status(404).json({
-      success: false,
-      error: 'Файл каталога не найден'
-    });
-  }
-
-  try {
-    const data = fs.readFileSync(filePath, 'utf8');
-    const jsonData = JSON.parse(data);
-
-    res.json({
-      success: true,
-      name: name,
-      displayName: getCatalogDisplayName(name),
-      data: jsonData,
-      itemsCount: jsonData.items ? jsonData.items.length : 0,
-      lastModified: fs.statSync(filePath).mtimeMs
-    });
-  } catch (error) {
-    console.error(`Ошибка чтения каталога ${name}:`, error);
-    res.status(500).json({
-      success: false,
-      error: 'Ошибка чтения каталога'
-    });
-  }
+  res.json({
+    success: true,
+    name: name,
+    displayName: getCatalogDisplayName(name),
+    data: jsonData,
+    itemsCount: jsonData.items ? jsonData.items.length : 0,
+    lastModified: mtimeMs
+  });
 });
 
 // Получить элементы каталога с поддержкой пагинации
 app.get('/api/catalog/:name/items', (req, res) => {
   const { name } = req.params;
   const { from = 0, limit = 50 } = req.query;
+  if (!CATALOG_SOURCES[name]) return res.status(404).json({ success: false, error: 'Каталог не найден' });
 
-  if (!CATALOG_SOURCES[name]) {
-    return res.status(404).json({
-      success: false,
-      error: 'Каталог не найден'
-    });
-  }
+  const jsonData = getCatalogFromRAM(name); // ⚡ Мгновенно из RAM
+  if (!jsonData) return res.status(404).json({ success: false, error: 'Файл каталога не найден' });
 
-  const filePath = path.join(CATALOG_DIR, `${name}.json`);
+  const allItems = jsonData.items || [];
+  const totalItems = jsonData.all_index || allItems.length;
+  const fromIndex = parseInt(from, 10);
+  const limitCount = parseInt(limit, 10);
+  const items = allItems.slice(fromIndex, fromIndex + limitCount);
 
-  if (!fs.existsSync(filePath)) {
-    return res.status(404).json({
-      success: false,
-      error: 'Файл каталога не найден'
-    });
-  }
+  const itemsWithIndex = items.map((item, idx) => {
+    if (item.num_index === undefined) return { ...item, num_index: fromIndex + idx };
+    return item;
+  });
 
-  try {
-    const data = fs.readFileSync(filePath, 'utf8');
-    const jsonData = JSON.parse(data);
-
-    const allItems = jsonData.items || [];
-    const totalItems = jsonData.all_index || allItems.length;
-
-    // Преобразуем параметры в числа
-    const fromIndex = parseInt(from, 10);
-    const limitCount = parseInt(limit, 10);
-
-    // Получаем запрошенный диапазон
-    const items = allItems.slice(fromIndex, fromIndex + limitCount);
-
-    // Добавляем num_index каждому элементу (если его нет)
-    const itemsWithIndex = items.map((item, idx) => {
-      if (item.num_index === undefined) {
-        return {
-          ...item,
-          num_index: fromIndex + idx
-        };
-      }
-      return item;
-    });
-
-    res.json({
-      success: true,
-      items: itemsWithIndex,
-      pagination: {
-        from: fromIndex,
-        limit: limitCount,
-        returned: items.length,
-        total: totalItems,
-        hasMore: fromIndex + items.length < totalItems
-      }
-    });
-
-  } catch (error) {
-    console.error(`Ошибка чтения каталога ${name}:`, error);
-    res.status(500).json({
-      success: false,
-      error: 'Ошибка чтения каталога'
-    });
-  }
+  res.json({
+    success: true,
+    items: itemsWithIndex,
+    pagination: {
+      from: fromIndex, limit: limitCount, returned: items.length,
+      total: totalItems, hasMore: fromIndex + items.length < totalItems
+    }
+  });
 });
 
 // Получить элемент каталога по ID
 app.get('/api/catalog/:name/item/:id', (req, res) => {
   const { name, id } = req.params;
+  if (!CATALOG_SOURCES[name]) return res.status(404).json({ success: false, error: 'Каталог не найден' });
 
-  if (!CATALOG_SOURCES[name]) {
-    return res.status(404).json({
-      success: false,
-      error: 'Каталог не найден'
-    });
-  }
+  const jsonData = getCatalogFromRAM(name); // ⚡ Мгновенно из RAM
+  if (!jsonData) return res.status(404).json({ success: false, error: 'Файл каталога не найден' });
 
-  const filePath = path.join(CATALOG_DIR, `${name}.json`);
+  const item = (jsonData.items || []).find(item => item.id == id);
+  if (!item) return res.status(404).json({ success: false, error: 'Элемент не найден' });
 
-  if (!fs.existsSync(filePath)) {
-    return res.status(404).json({
-      success: false,
-      error: 'Файл каталога не найден'
-    });
-  }
-
-  try {
-    const data = fs.readFileSync(filePath, 'utf8');
-    const jsonData = JSON.parse(data);
-
-    const item = (jsonData.items || []).find(item => item.id == id);
-
-    if (!item) {
-      return res.status(404).json({
-        success: false,
-        error: 'Элемент не найден'
-      });
-    }
-
-    res.json({
-      success: true,
-      item
-    });
-  } catch (error) {
-    console.error(`Ошибка чтения каталога ${name}:`, error);
-    res.status(500).json({
-      success: false,
-      error: 'Ошибка чтения каталога'
-    });
-  }
+  res.json({ success: true, item });
 });
 
 // Принудительное обновление каталога
@@ -2406,29 +2654,22 @@ async function createHLSStream(inputUrl, streamId, startTime = null, torrServerU
         const stream = activeStreams.get(streamId);
 
         if (stream) {
-          // Увеличиваем счетчик сегментов
+          // Увеличиваем счетчик сегментов в памяти (БЕЗ чтения диска!)
           stream.segmentCount = (stream.segmentCount || 0) + 1;
           stream.lastActivity = Date.now();
 
-          // Получаем актуальное количество сегментов в директории
-          let currentCount = 0;
-          try {
-            if (fs.existsSync(outputDir)) {
-              const files = fs.readdirSync(outputDir);
-              const segmentFiles = files.filter(f => f.startsWith('segment') && f.endsWith('.mp4'));
-              currentCount = segmentFiles.length;
-            }
-          } catch (e) {
-            console.error(`[${streamId}] Ошибка чтения директории:`, e.message);
-          }
+          const currentCount = stream.segmentCount; // Используем счетчик из RAM
 
-          console.log(`[${streamId}] 📊 Сегмент #${stream.segmentCount}, всего в директории: ${currentCount}`);
+          // Логируем реже, чтобы не спамить в консоль (например, каждые 5 сегментов)
+          if (currentCount % 5 === 0 || currentCount <= 3) {
+            console.log(`[${streamId}] 📊 Сегмент #${currentCount} (в памяти)`);
+          }
 
           // === ЛОГИКА УПРАВЛЕНИЯ БУФЕРОМ ===
           const MAX_SEGMENTS = 22;
 
-          // Если сегментов больше или равно 30 - ставим на паузу
-          if (currentCount >= MAX_SEGMENTS && stream && !stream.clearPaused && !stream.isPaused) {
+          // Если сегментов больше или равно 22 - ставим на паузу
+          if (currentCount >= MAX_SEGMENTS && !stream.clearPaused && !stream.isPaused) {
             console.log(`[${streamId}] ⏸️ Сегментов ${currentCount} >= ${MAX_SEGMENTS}, ставим поток на паузу`);
 
             try {
@@ -3441,8 +3682,8 @@ app.get('/hls/:streamId/:file', (req, res) => {
                     const currentStream = activeStreams.get(streamId);
                     if (currentStream && currentStream.clients.size === 0) {
                       console.log(`[${streamId}] Останавливаем FFmpeg`);
-                      if (currentStream.process && !currentStream.process.killed) {
-                        currentStream.process.kill('SIGTERM');
+                      if (currentStream.process) {
+                        killFfmpegProcess(currentStream.process, streamId);
                       }
                       activeStreams.delete(streamId);
                       cleanupStreamDir(streamId, currentStream.outputDir);
@@ -3525,89 +3766,86 @@ app.post('/hls/stop/:streamId', async (req, res) => {
   }
 });
 
-// Эндпоинт для удаления старых сегментов HLS
+// Эндпоинт для удаления старых сегментов HLS (Асинхронный + Калибровка RAM)
 app.post('/hls/cleanup-segments/:streamId', async (req, res) => {
   const { streamId } = req.params;
   const { keepFromSegment } = req.body;
 
-  console.log(`🧹 Очистка сегментов для потока ${streamId}, оставляем с сегмента ${keepFromSegment}`);
+  // Валидация
+  const keepFrom = parseInt(keepFromSegment, 10);
+  if (isNaN(keepFrom) || keepFrom < 0) {
+    return res.status(400).json({ success: false, error: 'Некорректное значение keepFromSegment' });
+  }
 
   const streamDir = path.join(HLS_DIR, streamId);
 
-  if (!fs.existsSync(streamDir)) {
+  // Асинхронная проверка директории
+  try {
+    await fs.promises.access(streamDir);
+  } catch (e) {
     return res.status(404).json({ error: 'Директория потока не найдена' });
   }
 
   try {
-    const files = fs.readdirSync(streamDir);
-    const segmentFiles = files.filter(file => file.startsWith('segment') && file.endsWith('.mp4'));
-
-    const segments = segmentFiles.map(file => {
-      const match = file.match(/segment(\d+)\.mp4/);
-      return match ? { file, number: parseInt(match[1], 10) } : null;
-    }).filter(s => s !== null);
+    // 1. Одно асинхронное чтение директории
+    const files = await fs.promises.readdir(streamDir);
+    const segments = files
+      .filter(file => file.startsWith('segment') && file.endsWith('.mp4'))
+      .map(file => {
+        const match = file.match(/segment(\d+)\.mp4/);
+        return match ? { file, number: parseInt(match[1], 10) } : null;
+      })
+      .filter(s => s !== null);
 
     segments.sort((a, b) => a.number - b.number);
-
-    // Проверяем количество сегментов ДО очистки
     const currentCount = segments.length;
-    console.log(`📊 Текущее количество сегментов: ${currentCount}`);
-
-    // // Если сегментов больше 26 - ставим на паузу
     const stream = activeStreams.get(streamId);
-    // if (currentCount >= 26 && stream && !stream.clearPaused) {
-    //   console.log(`⚠️ Сегментов ${currentCount} >= 26, ставим поток на паузу`);
-    //   if (isWindows && windowsPause) {
-    //     await windowsPause.suspend(stream.process.pid);
-    //   } else {
-    //     stream.process.kill('SIGSTOP');
-    //   }
-    //   stream.clearPaused = true;
-    // }
 
-    // Удаляем старые сегменты
-    const toDelete = segments.filter(s => s.number < keepFromSegment);
-    let deletedCount = 0;
+    // 2. Определяем, что нужно удалить
+    const toDelete = segments.filter(s => s.number < keepFrom);
 
-    for (const seg of toDelete) {
+    // 3. Параллельное асинхронное удаление (не блокирует Event Loop!)
+    const deletePromises = toDelete.map(seg => {
       const filePath = path.join(streamDir, seg.file);
-      try {
-        fs.unlinkSync(filePath);
-        console.log(`✅ Удален сегмент: ${seg.file}`);
-        deletedCount++;
-      } catch (err) {
-        console.error(`❌ Ошибка удаления ${seg.file}:`, err.message);
-      }
+      return fs.promises.unlink(filePath).catch(() => null); // Игнорируем ошибки удаления
+    });
+
+    const deleteResults = await Promise.all(deletePromises);
+    const deletedCount = deleteResults.filter(r => r !== null).length;
+
+    // Считаем остаток математически (без второго чтения диска!)
+    const remainingSegments = currentCount - deletedCount;
+
+    // === ВАША ЛОГИКА: ЖЕСТКАЯ СИНХРОНИЗАЦИЯ (КАЛИБРОВКА) ===
+    if (stream) {
+      // Приравниваем RAM к фактическому остатку на диске
+      stream.segmentCount = remainingSegments;
+      console.log(`📊 Синхронизация RAM: segmentCount установлен в ${remainingSegments} (было ~${currentCount}, удалено ${deletedCount})`);
+    } else {
+      console.log(`📊 Сегментов: было ${currentCount}, удалено ${deletedCount}, осталось ${remainingSegments}`);
     }
 
-    // Проверяем количество сегментов ПОСЛЕ очистки
-    const remainingFiles = fs.readdirSync(streamDir);
-    const remainingSegments = remainingFiles.filter(f => f.startsWith('segment') && f.endsWith('.mp4')).length;
-    console.log(`📊 После очистки осталось сегментов: ${remainingSegments}`);
-
-    // Если сегментов меньше либо равно 16 и поток на паузе - возобновляем
+    // 4. Логика пробуждения потока, если буфер освободился
     if (remainingSegments <= 10 && stream && stream.clearPaused && stream.isPaused) {
       console.log(`✅ Сегментов ${remainingSegments} <= 10, возобновляем поток`);
 
-      // Проверяем, жив ли процесс
       let processAlive = false;
       try {
         if (stream.process) {
-          process.kill(stream.process.pid, 0); // Проверка существования процесса
+          process.kill(stream.process.pid, 0); // Проверка существования
           processAlive = true;
         }
       } catch (e) {
-        console.log(`⚠️ Процесс FFmpeg мерт (${e.message}), поток будет пересоздан при следующем запросе`);
+        console.log(`⚠️ Процесс FFmpeg мертв, сбрасываем флаги паузы`);
         stream.clearPaused = false;
         stream.isPaused = false;
-        // Не удаляем поток, он пересоздастся автоматически
       }
 
       if (processAlive) {
         if (isWindows && windowsPause) {
-          await windowsPause.resume(stream.process.pid);
+          await windowsPause.resume(stream.process.pid).catch(() => { });
         } else {
-          stream.process.kill('SIGCONT');
+          try { stream.process.kill('SIGCONT'); } catch (e) { }
         }
         stream.clearPaused = false;
         stream.isPaused = false;
@@ -3617,19 +3855,15 @@ app.post('/hls/cleanup-segments/:streamId', async (req, res) => {
     res.json({
       success: true,
       streamId,
-      keepFromSegment,
+      keepFromSegment: keepFrom,
       deleted: deletedCount,
       remaining: remainingSegments,
       wasPaused: stream?.isPaused || false,
       message: `Удалено ${deletedCount} сегментов. Осталось: ${remainingSegments}`
     });
-
   } catch (error) {
     console.error(`❌ Ошибка очистки сегментов:`, error);
-    res.status(500).json({
-      success: false,
-      error: error.message
-    });
+    res.status(500).json({ success: false, error: error.message });
   }
 });
 
@@ -3913,24 +4147,22 @@ app.get('/api/tmdb/details', async (req, res) => {
 
     // ---- СОХРАНЯЕМ В КЭШ ----
     try {
-      const fs = require('fs');
-      const path = require('path');
+      const key = `${type}_${id}`;
 
-      // Создаем директорию если её нет
+      // Сохраняем в RAM
+      tmdbDetailCache.set(key, enrichedData);
+
+      // Сохраняем на диск
       if (!fs.existsSync(TMDB_DETAIL_CACHE_DIR)) {
         fs.mkdirSync(TMDB_DETAIL_CACHE_DIR, { recursive: true });
       }
-
-      // Формируем имя файла: type_id.json (например movie_123.json)
       const cacheFilename = `${type}_${id}.json`;
       const cacheFilePath = path.join(TMDB_DETAIL_CACHE_DIR, cacheFilename);
-
-      // Сохраняем enrichedData в файл
       fs.writeFileSync(cacheFilePath, JSON.stringify(enrichedData, null, 2), 'utf8');
-      console.log(`💾 Сохранено в кэш: ${cacheFilePath}`);
+
+      console.log(`💾 Сохранено в кэш деталей (RAM + диск): ${cacheFilePath}`);
     } catch (cacheError) {
       console.error('⚠️ Ошибка при сохранении в кэш:', cacheError.message);
-      // Не прерываем выполнение, просто логируем ошибку
     }
 
     res.json(enrichedData);
@@ -4294,40 +4526,85 @@ function getSystemInfo() {
   };
 }
 
+// ============ ФОНОВЫЙ МОНИТОРИНГ ДИСКА ============
+let storageStatsCache = {
+  catalog: { size: 0, sizeFormatted: '0 B', fileCount: 0 },
+  hls: { size: 0, sizeFormatted: '0 B', fileCount: 0 },
+  cache: { size: 0, sizeFormatted: '0 B', fileCount: 0 },
+  fileInfoCache: { size: 0, sizeFormatted: '0 B', fileCount: 0 },
+  clients: { size: 0, sizeFormatted: '0 B', fileCount: 0 },
+  timecodes: { size: 0, sizeFormatted: '0 B', fileCount: 0 },
+  audioPrefs: { size: 0, sizeFormatted: '0 B', fileCount: 0 },
+  history: { size: 0, sizeFormatted: '0 B', fileCount: 0 },
+  sync: { size: 0, sizeFormatted: '0 B', fileCount: 0 },
+  total: { size: 0, sizeFormatted: '0 B' }
+};
+
+async function updateStorageStatsInBackground() {
+  try {
+    // Быстрый подсчет файлов (без рекурсии, только корень папок, так как у вас плоская структура кэшей)
+    async function getStats(dirPath) {
+      if (!fs.existsSync(dirPath)) return { size: 0, count: 0 };
+      try {
+        const files = await fs.promises.readdir(dirPath, { withFileTypes: true });
+        let size = 0;
+        let count = 0;
+        for (const file of files) {
+          count++;
+          if (file.isFile()) {
+            try {
+              const stat = await fs.promises.stat(path.join(dirPath, file.name));
+              size += stat.size;
+            } catch (e) { }
+          } else if (file.isDirectory()) {
+            // Для HLS и Catalog считаем рекурсивно, но асинхронно
+            const subStats = await getDirectorySize(path.join(dirPath, file.name));
+            size += subStats;
+          }
+        }
+        return { size, count };
+      } catch (e) {
+        return { size: 0, count: 0 };
+      }
+    }
+
+    const [catalog, hls, cache, fileInfoCache, clients, timecodes, audioPrefs, history, sync] = await Promise.all([
+      getStats(CATALOG_DIR), getStats(HLS_DIR), getStats(CACHE_DIR),
+      getStats(FILE_INFO_CACHE_DIR), getStats(CLIENTS_DIR), getStats(TIMECODES_DIR),
+      getStats(AUDIO_PREFS_DIR), getStats(HISTORY_DIR), getStats(SYNC_DIR)
+    ]);
+
+    const totalSize = catalog.size + hls.size + cache.size + fileInfoCache.size +
+      clients.size + timecodes.size + audioPrefs.size + history.size + sync.size;
+
+    // Обновляем глобальный кэш
+    storageStatsCache = {
+      catalog: { size: catalog.size, sizeFormatted: formatBytes(catalog.size), fileCount: catalog.count },
+      hls: { size: hls.size, sizeFormatted: formatBytes(hls.size), fileCount: hls.count },
+      cache: { size: cache.size, sizeFormatted: formatBytes(cache.size), fileCount: cache.count },
+      fileInfoCache: { size: fileInfoCache.size, sizeFormatted: formatBytes(fileInfoCache.size), fileCount: fileInfoCache.count },
+      clients: { size: clients.size, sizeFormatted: formatBytes(clients.size), fileCount: clients.count },
+      timecodes: { size: timecodes.size, sizeFormatted: formatBytes(timecodes.size), fileCount: timecodes.count },
+      audioPrefs: { size: audioPrefs.size, sizeFormatted: formatBytes(audioPrefs.size), fileCount: audioPrefs.count },
+      history: { size: history.size, sizeFormatted: formatBytes(history.size), fileCount: history.count },
+      sync: { size: sync.size, sizeFormatted: formatBytes(sync.size), fileCount: sync.count },
+      total: { size: totalSize, sizeFormatted: formatBytes(totalSize) }
+    };
+  } catch (err) {
+    console.error('Ошибка фонового обновления статистики диска:', err);
+  }
+}
+
+// Запускаем фоновое обновление каждые 60 секунд
+setInterval(updateStorageStatsInBackground, 60 * 1000);
+// И запускаем один раз при старте (не блокируя)
+setTimeout(updateStorageStatsInBackground, 5000);
+
 // Эндпоинт для получения нагрузки сервера
 app.get('/api/status/load', async (req, res) => {
   try {
-    const auth = req.headers['x-admin-token'];
-    // Необязательная аутентификация, но можно добавить для безопасности
-    // if (auth !== 'videoloop-admin') {
-    //   return res.status(403).json({ error: 'Доступ запрещен' });
-    // }
-
-    // Получаем размеры директорий
-    const [catalogSize, hlsSize, cacheSize, fileInfoCacheSize, clientsSize, timecodesSize, audioPrefsSize, historySize, syncSize] = await Promise.all([
-      getDirectorySize(CATALOG_DIR),
-      getDirectorySize(HLS_DIR),
-      getDirectorySize(CACHE_DIR),
-      getDirectorySize(FILE_INFO_CACHE_DIR),
-      getDirectorySize(CLIENTS_DIR),
-      getDirectorySize(TIMECODES_DIR),
-      getDirectorySize(AUDIO_PREFS_DIR),
-      getDirectorySize(HISTORY_DIR),
-      getDirectorySize(SYNC_DIR)
-    ]);
-
-    const totalAppSize = catalogSize + hlsSize + cacheSize + fileInfoCacheSize +
-      clientsSize + timecodesSize + audioPrefsSize + historySize + syncSize;
-
-    // Статистика по файлам в каждой директории
-    function getFileCount(dirPath) {
-      if (!fs.existsSync(dirPath)) return 0;
-      try {
-        return fs.readdirSync(dirPath).length;
-      } catch {
-        return 0;
-      }
-    }
+    // Берем готовые данные из фонового кэша (мгновенно!)
+    const stats = storageStatsCache;
 
     const processLoad = getProcessLoad();
     const systemInfo = getSystemInfo();
@@ -4367,106 +4644,36 @@ app.get('/api/status/load', async (req, res) => {
       success: true,
       timestamp: Date.now(),
       timestampFormatted: new Date().toLocaleString(),
-
-      // Нагрузка на процесс
       process: {
-        pid: process.pid,
-        title: process.title,
-        cpu: processLoad.cpu,
-        memory: processLoad.memory,
-        uptime: processLoad.uptime
+        pid: process.pid, title: process.title,
+        cpu: processLoad.cpu, memory: processLoad.memory, uptime: processLoad.uptime
       },
-
-      // Системная информация
       system: systemInfo,
-
-      // Размеры директорий
       storage: {
-        catalog: {
-          path: CATALOG_DIR,
-          size: catalogSize,
-          sizeFormatted: formatBytes(catalogSize),
-          fileCount: getFileCount(CATALOG_DIR)
-        },
-        hls: {
-          path: HLS_DIR,
-          size: hlsSize,
-          sizeFormatted: formatBytes(hlsSize),
-          fileCount: getFileCount(HLS_DIR)
-        },
-        cache: {
-          path: CACHE_DIR,
-          size: cacheSize,
-          sizeFormatted: formatBytes(cacheSize),
-          fileCount: getFileCount(CACHE_DIR)
-        },
-        fileInfoCache: {
-          path: FILE_INFO_CACHE_DIR,
-          size: fileInfoCacheSize,
-          sizeFormatted: formatBytes(fileInfoCacheSize),
-          fileCount: getFileCount(FILE_INFO_CACHE_DIR)
-        },
-        clients: {
-          path: CLIENTS_DIR,
-          size: clientsSize,
-          sizeFormatted: formatBytes(clientsSize),
-          fileCount: getFileCount(CLIENTS_DIR)
-        },
-        timecodes: {
-          path: TIMECODES_DIR,
-          size: timecodesSize,
-          sizeFormatted: formatBytes(timecodesSize),
-          fileCount: getFileCount(TIMECODES_DIR)
-        },
-        audioPrefs: {
-          path: AUDIO_PREFS_DIR,
-          size: audioPrefsSize,
-          sizeFormatted: formatBytes(audioPrefsSize),
-          fileCount: getFileCount(AUDIO_PREFS_DIR)
-        },
-        history: {
-          path: HISTORY_DIR,
-          size: historySize,
-          sizeFormatted: formatBytes(historySize),
-          fileCount: getFileCount(HISTORY_DIR)
-        },
-        sync: {
-          path: SYNC_DIR,
-          size: syncSize,
-          sizeFormatted: formatBytes(syncSize),
-          fileCount: getFileCount(SYNC_DIR)
-        },
-        total: {
-          size: totalAppSize,
-          sizeFormatted: formatBytes(totalAppSize)
-        }
+        catalog: { path: CATALOG_DIR, ...stats.catalog },
+        hls: { path: HLS_DIR, ...stats.hls },
+        cache: { path: CACHE_DIR, ...stats.cache },
+        fileInfoCache: { path: FILE_INFO_CACHE_DIR, ...stats.fileInfoCache },
+        clients: { path: CLIENTS_DIR, ...stats.clients },
+        timecodes: { path: TIMECODES_DIR, ...stats.timecodes },
+        audioPrefs: { path: AUDIO_PREFS_DIR, ...stats.audioPrefs },
+        history: { path: HISTORY_DIR, ...stats.history },
+        sync: { path: SYNC_DIR, ...stats.sync },
+        total: stats.total
       },
-
-      // Активные потоки
       streams: activeStreamsInfo,
-
-      // Клиенты
       clients: clientsInfo,
-
-      // Дополнительная информация
       diagnostics: {
         ffmpegAvailable: await checkFfmpeg(),
         ytdlpAvailable: await checkYtDlp(),
         activeStreamsCount: activeStreams.size,
-        totalCatalogsLoaded: Object.keys(CATALOG_SOURCES).filter(name => {
-          const filePath = path.join(CATALOG_DIR, `${name}.json`);
-          return fs.existsSync(filePath);
-        }).length,
+        totalCatalogsLoaded: Object.keys(CATALOG_SOURCES).filter(name => fs.existsSync(path.join(CATALOG_DIR, `${name}.json`))).length,
         totalCatalogsCount: Object.keys(CATALOG_SOURCES).length
       }
     });
-
   } catch (error) {
     console.error('Ошибка получения статуса нагрузки:', error);
-    res.status(500).json({
-      success: false,
-      error: error.message
-    });
+    res.status(500).json({ success: false, error: error.message });
   }
 });
 
@@ -4706,7 +4913,7 @@ async function startServer() {
   }
 
   // Инициализация каталогов
-  await initializeCatalogs();
+  initializeCatalogs();
 
   app.listen(PORT, () => {
 
