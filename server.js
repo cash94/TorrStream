@@ -1,4 +1,4 @@
-const version = 'TorrStream.1.0.24';
+const version = 'TorrStream.1.0.25';
 const express = require('express');
 const cors = require('cors');
 const { spawn } = require('child_process');
@@ -2584,10 +2584,11 @@ async function createHLSStream(inputUrl, streamId, startTime = null, torrServerU
   }
 
   ffmpegArgs.push(
-    '-analyzeduration', '1000000',  // 1 секунда (экономия ~2-3 сек)
-    '-probesize', '2000000',
-    '-readrate', '1.5',
-    '-fflags', '+genpts+discardcorrupt',
+    '-analyzeduration', '100000',
+    '-probesize', '500000',
+    '-fflags', '+nobuffer+genpts+discardcorrupt',
+    '-flags', '+low_delay',
+    '-flush_packets', '1',
     '-reconnect', '1',
     '-reconnect_streamed', '1',
     '-reconnect_delay_max', '5',
@@ -2610,8 +2611,9 @@ async function createHLSStream(inputUrl, streamId, startTime = null, torrServerU
     '-avoid_negative_ts', 'disabled',
     '-max_muxing_queue_size', '1024',
     '-f', 'hls',
-    '-max_delay', '2000000',
-    '-hls_time', '4',
+    //'-max_delay', '2000000',
+    '-max_delay', '0',
+    '-hls_time', '2',
     '-hls_init_time', '1',
     '-hls_segment_type', 'fmp4',
     '-hls_fmp4_init_filename', 'init.mp4',
@@ -2619,8 +2621,10 @@ async function createHLSStream(inputUrl, streamId, startTime = null, torrServerU
     '-hls_segment_filename', segmentPath,
     '-hls_playlist_type', 'event',
     '-hls_list_size', '0',
-    '-hls_flags', 'program_date_time',
-    '-hls_segment_options', 'movflags=+frag_discont',
+    //'-hls_flags', 'program_date_time+discont_start',
+    '-hls_flags', 'discont_start+append_list',
+    '-hls_segment_options', 'movflags=+faststart+empty_moov+default_base_moof+skip_trailer+omit_tfhd_offset+frag_discont',
+    //'-hls_segment_options', 'movflags=+frag_discont',
     '-y', playlistPath
   );
 
@@ -2666,7 +2670,7 @@ async function createHLSStream(inputUrl, streamId, startTime = null, torrServerU
           }
 
           // === ЛОГИКА УПРАВЛЕНИЯ БУФЕРОМ ===
-          const MAX_SEGMENTS = 22;
+          const MAX_SEGMENTS = 30;
 
           // Если сегментов больше или равно 22 - ставим на паузу
           if (currentCount >= MAX_SEGMENTS && !stream.clearPaused && !stream.isPaused) {
@@ -3826,8 +3830,8 @@ app.post('/hls/cleanup-segments/:streamId', async (req, res) => {
     }
 
     // 4. Логика пробуждения потока, если буфер освободился
-    if (remainingSegments <= 10 && stream && stream.clearPaused && stream.isPaused) {
-      console.log(`✅ Сегментов ${remainingSegments} <= 10, возобновляем поток`);
+    if (remainingSegments <= 15 && stream && stream.clearPaused && stream.isPaused) {
+      console.log(`✅ Сегментов ${remainingSegments} <= 15, возобновляем поток`);
 
       let processAlive = false;
       try {
