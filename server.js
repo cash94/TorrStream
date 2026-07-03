@@ -2768,16 +2768,16 @@ async function createHLSStream(inputUrl, streamId, startTime = null, torrServerU
     });
 
     ffmpeg.on('close', (code) => {
-      processExited = true;
-      clearTimeout(processTimeout);
+      //processExited = true;
+      //clearTimeout(processTimeout);
       console.log(`[${streamId}] FFmpeg завершился с кодом ${code}`);
-      const currentStream = activeStreams.get(streamId);
-      if (currentStream && currentStream.process === ffmpeg) {
-        activeStreams.delete(streamId);
-      }
-      if (!playlistCreated) {
-        reject(new Error(`FFmpeg exited with code ${code}: ${ffmpegError}`));
-      }
+      //const currentStream = activeStreams.get(streamId);
+      //if (currentStream && currentStream.process === ffmpeg) {
+        //activeStreams.delete(streamId);
+      //}
+      //if (!playlistCreated) {
+        //reject(new Error(`FFmpeg exited with code ${code}: ${ffmpegError}`));
+      //}
     });
 
     ffmpeg.on('error', (err) => {
