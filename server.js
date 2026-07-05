@@ -194,6 +194,7 @@ if (!fs.existsSync(TMDB_DETAIL_CACHE_DIR)) fs.mkdirSync(TMDB_DETAIL_CACHE_DIR, {
 const catalogsCache = new Map();
 const tmdbCache = new Map();
 const tmdbDetailCache = new Map();
+const newStream = new Map();
 
 // Функция получения клиента из кэша
 function getClientFromCache(clientId) {
@@ -1237,25 +1238,24 @@ setInterval(() => {
 // Очистка orphan-директорий (которые остались без потока в activeStreams)
 setInterval(() => {
   if (!fs.existsSync(HLS_DIR)) return;
-
   const now = Date.now();
-
   fs.readdir(HLS_DIR, (err, files) => {
     if (err) return;
-
     files.forEach(file => {
       const filePath = path.join(HLS_DIR, file);
-
       try {
         const stat = fs.statSync(filePath);
         if (!stat.isDirectory()) return;
-
         const stream = activeStreams.get(file);
 
-        // Если нет в activeStreams - удаляем (orphan директория)
-        if (!stream) {
+        // 🆕 Проверяем, не находится ли директория в процессе создания
+        const isCreating = newStream.has(file);
+
+        if (!stream && !isCreating) {
           console.log(`🧹 [${file}] Удаление orphan-директории`);
           fs.rm(filePath, { recursive: true, force: true }, () => { });
+        } else if (!stream && isCreating) {
+          console.log(`⏳ [${file}] Пропуск удаления: поток в процессе создания (newStream)`);
         }
         // Если есть в activeStreams, но неактивен более 40 секунд - тоже удаляем
         else {
@@ -2526,6 +2526,8 @@ async function getAudioStreamsInfo(inputUrl) {
 
 async function createHLSStream(inputUrl, streamId, startTime = null, torrServerUrl = null, audioTrack = null, isSeek = false, multiChannel = false, duration = null, clientId) {
 
+  newStream.set(streamId, true);
+
   // Проверяем, является ли URL YouTube
   const youtubeRegex = /(youtube\.com|youtu\.be)/i;
   if (youtubeRegex.test(inputUrl)) {
@@ -2645,6 +2647,7 @@ async function createHLSStream(inputUrl, streamId, startTime = null, torrServerU
     const processTimeout = setTimeout(() => {
       if (!playlistCreated && !processExited) {
         console.error(`[${streamId}] Таймаут создания потока`);
+        newStream.delete(streamId);
         ffmpeg.kill('SIGKILL');
         reject(new Error('Timeout creating HLS stream'));
       }
@@ -2721,6 +2724,7 @@ async function createHLSStream(inputUrl, streamId, startTime = null, torrServerU
       // === ПРОВЕРКА СОЗДАНИЯ ПЛЕЙЛИСТА ===
       if (!playlistCreated && fs.existsSync(playlistPath)) {
         playlistCreated = true;
+        newStream.delete(streamId);
         clearTimeout(processTimeout);
 
         console.log(`[${streamId}] Плейлист создан, продолжаем в фоне`);
@@ -2771,17 +2775,19 @@ async function createHLSStream(inputUrl, streamId, startTime = null, torrServerU
       //processExited = true;
       //clearTimeout(processTimeout);
       console.log(`[${streamId}] FFmpeg завершился с кодом ${code}`);
+      newStream.delete(streamId);
       //const currentStream = activeStreams.get(streamId);
       //if (currentStream && currentStream.process === ffmpeg) {
-        //activeStreams.delete(streamId);
+      //activeStreams.delete(streamId);
       //}
       //if (!playlistCreated) {
-        //reject(new Error(`FFmpeg exited with code ${code}: ${ffmpegError}`));
+      //reject(new Error(`FFmpeg exited with code ${code}: ${ffmpegError}`));
       //}
     });
 
     ffmpeg.on('error', (err) => {
       processExited = true;
+      newStream.delete(streamId);
       clearTimeout(processTimeout);
       console.error(`[${streamId}] FFmpeg процесс ошибка:`, err);
       const currentStream = activeStreams.get(streamId);
