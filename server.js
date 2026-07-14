@@ -1,4 +1,4 @@
-const version = 'TorrStream.1.0.26';
+const version = 'TorrStream.1.0.27';
 const express = require('express');
 const cors = require('cors');
 const { spawn } = require('child_process');
@@ -93,6 +93,7 @@ const HISTORY_DIR = path.join(APP_DIR, 'history');
 const SYNC_DIR = path.join(APP_DIR, 'sync');
 const TMDB_CACHE_DIR = path.join(APP_DIR, 'tmdbCache');
 const TMDB_DETAIL_CACHE_DIR = path.join(APP_DIR, 'tmdbCacheDetails');
+const TRAFFIC_DIR = path.join(APP_DIR, 'traffic');
 
 async function createMacOsRamDisk() {
   const RAMDISK_NAME = 'VidaaRAMDisk';
@@ -190,6 +191,7 @@ if (!fs.existsSync(HISTORY_DIR)) fs.mkdirSync(HISTORY_DIR, { recursive: true });
 if (!fs.existsSync(SYNC_DIR)) fs.mkdirSync(SYNC_DIR, { recursive: true });
 if (!fs.existsSync(TMDB_CACHE_DIR)) fs.mkdirSync(TMDB_CACHE_DIR, { recursive: true });
 if (!fs.existsSync(TMDB_DETAIL_CACHE_DIR)) fs.mkdirSync(TMDB_DETAIL_CACHE_DIR, { recursive: true });
+if (!fs.existsSync(TRAFFIC_DIR)) fs.mkdirSync(TRAFFIC_DIR, { recursive: true });
 
 const catalogsCache = new Map();
 const tmdbCache = new Map();
@@ -566,7 +568,9 @@ function getCatalogDisplayName(name) {
     tv: '📺 Сериалы',
     cartoons: '🦊 Мультфильмы',
     cartoons_tv: '🐼 Мультсериалы',
-    anime: '🌸 Аниме'
+    anime: '🌸 Аниме',
+    quadhd: '🎞️ QuadHD (4K)',
+    legends: '🏆 Легенды'
   };
   return names[name] || name;
 }
@@ -598,7 +602,7 @@ function getCatalogsInfo() {
           size: fileSize,
           sizeFormatted: formatBytes(fileSize),
           lastModified: stats.mtimeMs,
-          lastModifiedISO: stats.toISOString(),
+          lastModifiedISO: new Date(stats.mtimeMs).toISOString(),
           itemCount
         };
       } else {
@@ -842,7 +846,7 @@ async function loadTmdbBasicToRAM() {
       await new Promise(resolve => setImmediate(resolve));
     }
 
-    console.log(`   ✅ TMDB базовый кэш: загружено ${loaded} записей (асинхронно)`);
+    console.log(`   ✅ TMDB базовый кэш: загружено ${loaded} записей`);
   } catch (e) {
     console.error('   ❌ Ошибка загрузки TMDB базового кэша:', e.message);
   }
@@ -875,7 +879,7 @@ async function loadTmdbDetailsToRAM() {
       await new Promise(resolve => setImmediate(resolve));
     }
 
-    console.log(`   ✅ TMDB детальный кэш: загружено ${loaded} записей (асинхронно)`);
+    console.log(`   ✅ TMDB детальный кэш: загружено ${loaded} записей`);
   } catch (e) {
     console.error('   ❌ Ошибка загрузки TMDB детального кэша:', e.message);
   }
@@ -968,9 +972,6 @@ function extractZipAsync(zipPath, extractTo) {
       // Linux/macOS: используем unzip
       command = `unzip -o "${zipPath}" -d "${extractTo}"`;
     }
-
-    console.log(`   📦 Распаковка (асинхронно): ${command}`);
-
     exec(command, { timeout: 60000 }, (error, stdout, stderr) => {
       if (error) {
         // Если системная утилита не найдена, fallback на AdmZip (синхронно, но с предупреждением)
@@ -1008,7 +1009,7 @@ async function downloadAndExtractTmdbCache() {
 
       fileStream.on('finish', async () => {
         fileStream.close();
-        console.log('📦 Распаковка ZIP (асинхронно, сервер НЕ подвисает)...');
+        console.log('📦 Распаковка ZIP...');
 
         try {
           // Асинхронная распаковка через системную утилиту
@@ -1058,7 +1059,7 @@ async function downloadAndExtractTmdbCacheDetails() {
 
       fileStream.on('finish', async () => {
         fileStream.close();
-        console.log('📦 Распаковка ZIP деталей (асинхронно)...');
+        console.log('📦 Распаковка ZIP деталей...');
 
         try {
           await extractZipAsync(tempZip, TMDB_DETAIL_CACHE_DIR);
@@ -1833,8 +1834,84 @@ setInterval(async () => {
   await updateAllCatalogs();
 }, 6 * 60 * 60 * 1000);
 
+// ============ УЧЕТ ТРАФИКА КЛИЕНТОВ ============
+function getCurrentMonthKey() {
+  const now = new Date();
+  return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
+}
+
+const trafficMemoryCache = new Map();
+let trafficFlushTimer = null;
+
+function addClientTraffic(clientId, bytes) {
+  if (!clientId || bytes <= 0) return;
+
+  const monthKey = getCurrentMonthKey();
+  const cacheKey = `${clientId}_${monthKey}`;
+
+  const current = trafficMemoryCache.get(cacheKey) || 0;
+  trafficMemoryCache.set(cacheKey, current + bytes);
+
+  // Сбрасываем на диск раз в 60 секунд
+  if (!trafficFlushTimer) {
+    trafficFlushTimer = setTimeout(flushTrafficToDisk, 60000);
+  }
+}
+
+async function flushTrafficToDisk() {
+  trafficFlushTimer = null;
+  if (trafficMemoryCache.size === 0) return;
+
+  // Делаем снимок кэша и очищаем его, чтобы не блокировать новые запросы
+  const cacheSnapshot = new Map(trafficMemoryCache);
+  trafficMemoryCache.clear();
+
+  // Группируем по клиентам и месяцам
+  const grouped = {};
+  for (const [key, bytes] of cacheSnapshot.entries()) {
+    // clientId - это MD5 хеш (без подчеркиваний), месяц всегда в конце после '_'
+    const lastUnderscore = key.lastIndexOf('_');
+    const clientId = key.substring(0, lastUnderscore);
+    const monthKey = key.substring(lastUnderscore + 1);
+
+    if (!grouped[clientId]) grouped[clientId] = {};
+    grouped[clientId][monthKey] = (grouped[clientId][monthKey] || 0) + bytes;
+  }
+
+  // Сохраняем каждый файл отдельно
+  for (const [clientId, months] of Object.entries(grouped)) {
+    for (const [monthKey, bytes] of Object.entries(months)) {
+      const fileName = `traffic-${clientId}-${monthKey}.json`;
+      const filePath = path.join(TRAFFIC_DIR, fileName);
+
+      let diskData = { bytes: 0 };
+      try {
+        if (fs.existsSync(filePath)) {
+          const existing = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+          diskData.bytes = existing.bytes || 0;
+        }
+      } catch (e) { }
+
+      diskData.bytes += bytes;
+      diskData.lastUpdated = Date.now();
+      diskData.clientId = clientId;
+      diskData.month = monthKey;
+
+      try {
+        const tempPath = filePath + '.tmp';
+        fs.writeFileSync(tempPath, JSON.stringify(diskData, null, 2));
+        fs.renameSync(tempPath, filePath); // Атомарная запись
+      } catch (e) {
+        console.error(`Ошибка сохранения файла трафика ${fileName}:`, e);
+      }
+    }
+  }
+}
+
 app.use(cors({ origin: ['http://localhost:3000', 'http://127.0.0.1:3000', '*'], credentials: true }));
 app.use((req, res, next) => {
+  req.clientId = getClientId(req);
+
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', 'Origin, X-Requested-With, Content-Type, Accept, Range');
@@ -1843,13 +1920,13 @@ app.use((req, res, next) => {
   if (req.method === 'OPTIONS') {
     return res.status(200).end();
   }
-
   next();
 });
+
 app.use(express.json());
 app.use(compression());
 app.use(express.static('public'));
-app.use('/hls', express.static(HLS_DIR));
+//app.use('/hls', express.static(HLS_DIR));
 
 // ============ ЭНДПОИНТЫ ДЛЯ КАТАЛОГОВ ============
 
@@ -2524,6 +2601,20 @@ async function getAudioStreamsInfo(inputUrl) {
   });
 }
 
+// Чтение TARGETDURATION из плейлиста для расчета буфера
+function getTargetDurationFromPlaylist(playlistPath) {
+  try {
+    const content = fs.readFileSync(playlistPath, 'utf8');
+    const match = content.match(/#EXT-X-TARGETDURATION:(\d+)/);
+    if (match) {
+      return parseInt(match[1], 10);
+    }
+  } catch (e) {
+    console.error(`Ошибка чтения TARGETDURATION:`, e.message);
+  }
+  return 10; // fallback: 10 секунд
+}
+
 async function createHLSStream(inputUrl, streamId, startTime = null, torrServerUrl = null, audioTrack = null, isSeek = false, multiChannel = false, duration = null, clientId) {
 
   newStream.set(streamId, true);
@@ -2673,11 +2764,11 @@ async function createHLSStream(inputUrl, streamId, startTime = null, torrServerU
           }
 
           // === ЛОГИКА УПРАВЛЕНИЯ БУФЕРОМ ===
-          const MAX_SEGMENTS = 30;
+          //const MAX_SEGMENTS = 30;
 
           // Если сегментов больше или равно 22 - ставим на паузу
-          if (currentCount >= MAX_SEGMENTS && !stream.clearPaused && !stream.isPaused) {
-            console.log(`[${streamId}] ⏸️ Сегментов ${currentCount} >= ${MAX_SEGMENTS}, ставим поток на паузу`);
+          if (currentCount >= (stream.maxSegments || 30) && !stream.isPaused) {
+            console.log(`[${streamId}] ⏸️ Сегментов ${currentCount} >= ${stream.maxSegments}, ставим поток на паузу`);
 
             try {
               if (isWindows && windowsPause) {
@@ -2685,7 +2776,6 @@ async function createHLSStream(inputUrl, streamId, startTime = null, torrServerU
               } else {
                 stream.process.kill('SIGSTOP');
               }
-              stream.clearPaused = true;
               stream.isPaused = true;
               console.log(`[${streamId}] ✅ Поток приостановлен`);
             } catch (err) {
@@ -2729,6 +2819,16 @@ async function createHLSStream(inputUrl, streamId, startTime = null, torrServerU
 
         console.log(`[${streamId}] Плейлист создан, продолжаем в фоне`);
 
+        // ============ ДИНАМИЧЕСКИЙ РАСЧЕТ БУФЕРА ============
+        const targetDuration = getTargetDurationFromPlaylist(playlistPath);
+        const BUFFER_TOTAL = 90;   // Общий буфер сервера (секунды)
+        const BUFFER_PLAYER = 30;  // Буфер плеера (секунды)
+
+        const maxSegments = Math.ceil(BUFFER_TOTAL / targetDuration);
+        const minSegments = Math.ceil(BUFFER_PLAYER / targetDuration);
+
+        console.log(`[${streamId}] 📊 TARGETDURATION=${targetDuration}с → maxSegments=${maxSegments}, minSegments=${minSegments}`);
+
         const streamInfo = {
           id: streamId,
           process: ffmpeg,
@@ -2748,10 +2848,11 @@ async function createHLSStream(inputUrl, streamId, startTime = null, torrServerU
           isPaused: false,
           clearPaused: false,
           timeout: null,
-          // === ДОБАВЛЯЕМ ПОЛЯ ДЛЯ УПРАВЛЕНИЯ БУФЕРОМ ===
+          // === ДИНАМИЧЕСКИЕ ЗНАЧЕНИЯ БУФЕРА ===
           segmentCount: 0,
-          maxSegments: 30,
-          minSegments: 16,
+          targetDuration: targetDuration,
+          maxSegments: maxSegments,
+          minSegments: minSegments,
           isBufferFull: false
         };
 
@@ -3651,7 +3752,7 @@ app.get('/hls/:streamId/:file', (req, res) => {
   if (stream) {
     stream.lastActivity = Date.now();
   }
-  const clientId = getClientId(req);
+  const clientId = req.clientId || getClientId(req);
   const filePath = path.join(HLS_DIR, streamId, file);
 
   if (!filePath.startsWith(HLS_DIR)) {
@@ -3664,48 +3765,54 @@ app.get('/hls/:streamId/:file', (req, res) => {
       return res.status(404).json({ error: 'Файл не найден' });
     }
 
-    const stream = activeStreams.get(streamId);
-
-    if (stream && file.endsWith('.m3u8')) {
-      if (!stream.clients.has(clientId)) {
-        console.log(`[${clientId}] [${streamId}] Новый клиент подключился`);
-        stream.clients.add(clientId);
-
-        if (stream.timeout) {
-          clearTimeout(stream.timeout);
-          stream.timeout = null;
-        }
-      }
-
-      req.on('close', () => {
-        setTimeout(() => {
-          if (stream && stream.clients.has(clientId)) {
-            setTimeout(() => {
-              if (stream && stream.clients.has(clientId)) {
-                stream.clients.delete(clientId);
-                console.log(`[${clientId}] [${streamId}] Клиент отключился, осталось: ${stream.clients.size}`);
-
-                if (stream.clients.size === 0) {
-                  console.log(`[${streamId}] Нет клиентов, остановка через 5с`);
-                  if (stream.timeout) clearTimeout(stream.timeout);
-                  stream.timeout = setTimeout(() => {
-                    const currentStream = activeStreams.get(streamId);
-                    if (currentStream && currentStream.clients.size === 0) {
-                      console.log(`[${streamId}] Останавливаем FFmpeg`);
-                      if (currentStream.process) {
-                        killFfmpegProcess(currentStream.process, streamId);
-                      }
-                      activeStreams.delete(streamId);
-                      cleanupStreamDir(streamId, currentStream.outputDir);
-                    }
-                  }, 5000);
-                }
-              }
-            }, 2000);
-          }
-        }, 1000);
-      });
+    // ============ ТОЧНЫЙ УЧЕТ ТРАФИКА ============
+    // Считаем реальный размер файла на диске и добавляем в статистику
+    if (!file.endsWith('.m3u8')) {
+      try {
+        const stats = fs.statSync(filePath);
+        addClientTraffic(clientId, stats.size);
+      } catch (e) { /* Игнорируем ошибки чтения */ }
     }
+
+    // const stream = activeStreams.get(streamId);
+    // if (stream && file.endsWith('.m3u8')) {
+    //   if (!stream.clients.has(clientId)) {
+    //     console.log(`[${clientId}] [${streamId}] Новый клиент подключился`);
+    //     stream.clients.add(clientId);
+    //     if (stream.timeout) {
+    //       clearTimeout(stream.timeout);
+    //       stream.timeout = null;
+    //     }
+    //   }
+
+    //   req.on('close', () => {
+    //     setTimeout(() => {
+    //       if (stream && stream.clients.has(clientId)) {
+    //         setTimeout(() => {
+    //           if (stream && stream.clients.has(clientId)) {
+    //             stream.clients.delete(clientId);
+    //             console.log(`[${clientId}] [${streamId}] Клиент отключился, осталось: ${stream.clients.size}`);
+    //             if (stream.clients.size === 0) {
+    //               console.log(`[${streamId}] Нет клиентов, остановка через 5с`);
+    //               if (stream.timeout) clearTimeout(stream.timeout);
+    //               stream.timeout = setTimeout(() => {
+    //                 const currentStream = activeStreams.get(streamId);
+    //                 if (currentStream && currentStream.clients.size === 0) {
+    //                   console.log(`[${streamId}] Останавливаем FFmpeg`);
+    //                   if (currentStream.process) {
+    //                     killFfmpegProcess(currentStream.process, streamId);
+    //                   }
+    //                   activeStreams.delete(streamId);
+    //                   cleanupStreamDir(streamId, currentStream.outputDir);
+    //                 }
+    //               }, 5000);
+    //             }
+    //           }
+    //         }, 2000);
+    //       }
+    //     }, 1000);
+    //   });
+    // }
 
     if (file.endsWith('.m3u8')) {
       res.setHeader('Content-Type', 'application/vnd.apple.mpegurl');
@@ -3836,8 +3943,8 @@ app.post('/hls/cleanup-segments/:streamId', async (req, res) => {
     }
 
     // 4. Логика пробуждения потока, если буфер освободился
-    if (remainingSegments <= 15 && stream && stream.clearPaused && stream.isPaused) {
-      console.log(`✅ Сегментов ${remainingSegments} <= 15, возобновляем поток`);
+    if (remainingSegments <= (stream.minSegments || 15) && stream.isPaused) {
+      console.log(`✅ Сегментов ${remainingSegments} <= ${stream.minSegments}, возобновляем поток`);
 
       let processAlive = false;
       try {
@@ -3847,7 +3954,6 @@ app.post('/hls/cleanup-segments/:streamId', async (req, res) => {
         }
       } catch (e) {
         console.log(`⚠️ Процесс FFmpeg мертв, сбрасываем флаги паузы`);
-        stream.clearPaused = false;
         stream.isPaused = false;
       }
 
@@ -3857,7 +3963,6 @@ app.post('/hls/cleanup-segments/:streamId', async (req, res) => {
         } else {
           try { stream.process.kill('SIGCONT'); } catch (e) { }
         }
-        stream.clearPaused = false;
         stream.isPaused = false;
       }
     }
@@ -3894,7 +3999,7 @@ app.post('/api/stream/pause', async (req, res) => {
   // Windows не поддерживает SIGSTOP
   if (isWindows && windowsPause) {
     try {
-      if (!stream.clearPaused) {
+      if (!stream.isPaused) {
         await windowsPause.suspend(stream.process.pid);
         stream.isPaused = true;
         console.log(`[${streamId}] FFmpeg приостановлен (SIGSTOP)`);
@@ -3910,7 +4015,7 @@ app.post('/api/stream/pause', async (req, res) => {
   }
 
   try {
-    if (!stream.clearPaused) {
+    if (!stream.isPaused) {
       stream.process.kill('SIGSTOP');
       stream.isPaused = true;
       console.log(`[${streamId}] FFmpeg приостановлен (SIGSTOP)`);
@@ -3942,7 +4047,7 @@ app.post('/api/stream/resume', async (req, res) => {
   // Windows не поддерживает SIGCONT
   if (isWindows && windowsPause) {
     try {
-      if (stream.clearPaused) {
+      if (stream.isPaused) {
         stream.isPaused = false;
         console.log(`[${streamId}] FFmpeg возобновлен (SIGCONT)`);
         return res.json({ success: true, message: 'Поток возобновлён (Windows)' });
@@ -3958,7 +4063,7 @@ app.post('/api/stream/resume', async (req, res) => {
   }
 
   try {
-    if (stream.clearPaused) {
+    if (stream.isPaused) {
       stream.isPaused = false;
       console.log(`[${streamId}] FFmpeg возобновлен (SIGCONT)`);
       res.json({ success: true, message: 'Поток возобновлен' });
@@ -4386,6 +4491,140 @@ app.get('/api/tmdb/seasons', async (req, res) => {
   }
 });
 
+// ============ СТАТИСТИКА ТРАФИКА ============
+
+// 1. Получить список всех доступных месяцев
+app.get('/api/traffic/months', (req, res) => {
+  const auth = req.headers['x-admin-token'];
+  if (auth !== 'videoloop-admin') return res.status(403).json({ error: 'Доступ запрещен' });
+
+  try {
+    const files = fs.readdirSync(TRAFFIC_DIR);
+    const monthsSet = new Set();
+    for (const file of files) {
+      if (file.startsWith('traffic-') && file.endsWith('.json')) {
+        const match = file.match(/-(\d{4}-\d{2})\.json$/);
+        if (match) monthsSet.add(match[1]);
+      }
+    }
+    // Добавляем месяцы из RAM, которые еще не на диске
+    for (const key of trafficMemoryCache.keys()) {
+      const lastUnderscore = key.lastIndexOf('_');
+      monthsSet.add(key.substring(lastUnderscore + 1));
+    }
+
+    const months = Array.from(monthsSet).sort().reverse();
+    res.json({ success: true, months });
+  } catch (e) {
+    res.json({ success: true, months: [] });
+  }
+});
+
+// 2. Получить список всех клиентов и их трафик за конкретный месяц
+app.get('/api/traffic/clients', (req, res) => {
+  const auth = req.headers['x-admin-token'];
+  if (auth !== 'videoloop-admin') return res.status(403).json({ error: 'Доступ запрещен' });
+
+  const monthKey = req.query.month || getCurrentMonthKey();
+  const suffix = `-${monthKey}.json`;
+
+  let trafficData = {};
+  try {
+    const files = fs.readdirSync(TRAFFIC_DIR);
+    for (const file of files) {
+      if (file.startsWith('traffic-') && file.endsWith(suffix)) {
+        const clientId = file.replace('traffic-', '').replace(suffix, '');
+        try {
+          const data = JSON.parse(fs.readFileSync(path.join(TRAFFIC_DIR, file), 'utf8'));
+          trafficData[clientId] = data.bytes || 0;
+        } catch (e) { }
+      }
+    }
+  } catch (e) { }
+
+  // Подтягиваем данные из RAM
+  for (const [key, bytes] of trafficMemoryCache.entries()) {
+    const lastUnderscore = key.lastIndexOf('_');
+    const mKey = key.substring(lastUnderscore + 1);
+    const cId = key.substring(0, lastUnderscore);
+    if (mKey === monthKey) {
+      trafficData[cId] = (trafficData[cId] || 0) + bytes;
+    }
+  }
+
+  const enrichedData = Object.entries(trafficData).map(([cId, bytes]) => {
+    const client = getClientFromCache(cId);
+    return {
+      clientId: cId,
+      bytes: bytes,
+      formatted: formatBytes(bytes),
+      ip: client?.ip || 'unknown',
+      userAgent: client?.userAgent ? client.userAgent.substring(0, 50) : 'unknown',
+      lastSeen: client?.lastSeen || null
+    };
+  }).sort((a, b) => b.bytes - a.bytes);
+
+  const totalBytes = Object.values(trafficData).reduce((a, b) => a + b, 0);
+
+  res.json({
+    success: true,
+    month: monthKey,
+    totalBytes: totalBytes,
+    totalFormatted: formatBytes(totalBytes),
+    clients: enrichedData
+  });
+});
+
+// 3. Получить личную историю трафика конкретного клиента (по всем месяцам)
+app.get('/api/traffic/client/:clientId', (req, res) => {
+  const auth = req.headers['x-admin-token'];
+  if (auth !== 'videoloop-admin') return res.status(403).json({ error: 'Доступ запрещен' });
+
+  const { clientId } = req.params;
+  const prefix = `traffic-${clientId}-`;
+  const suffix = `.json`;
+
+  let history = {};
+  try {
+    const files = fs.readdirSync(TRAFFIC_DIR);
+    for (const file of files) {
+      if (file.startsWith(prefix) && file.endsWith(suffix)) {
+        const monthKey = file.replace(prefix, '').replace(suffix, '');
+        try {
+          const data = JSON.parse(fs.readFileSync(path.join(TRAFFIC_DIR, file), 'utf8'));
+          history[monthKey] = data.bytes || 0;
+        } catch (e) { }
+      }
+    }
+  } catch (e) { }
+
+  // Добавляем текущий месяц из RAM
+  for (const [key, bytes] of trafficMemoryCache.entries()) {
+    const lastUnderscore = key.lastIndexOf('_');
+    const mKey = key.substring(lastUnderscore + 1);
+    const cId = key.substring(0, lastUnderscore);
+    if (cId === clientId) {
+      history[mKey] = (history[mKey] || 0) + bytes;
+    }
+  }
+
+  const months = Object.entries(history)
+    .map(([month, bytes]) => ({ month, bytes, formatted: formatBytes(bytes) }))
+    .sort((a, b) => b.month.localeCompare(a.month)); // Новые месяцы сверху
+
+  const totalBytes = Object.values(history).reduce((a, b) => a + b, 0);
+  const clientInfo = getClientFromCache(clientId);
+
+  res.json({
+    success: true,
+    clientId: clientId,
+    ip: clientInfo?.ip || 'unknown',
+    userAgent: clientInfo?.userAgent || 'unknown',
+    totalBytes: totalBytes,
+    totalFormatted: formatBytes(totalBytes),
+    history: months
+  });
+});
 
 app.get('/status', async (req, res) => {
   const ffmpegAvailable = await checkFfmpeg();
@@ -4865,9 +5104,9 @@ function stopTorrServer() {
   }
 }
 
-process.on('exit', stopTorrServer);
-process.on('SIGINT', () => { stopTorrServer(); process.exit(0); });
-process.on('SIGTERM', () => { stopTorrServer(); process.exit(0); });
+process.on('exit', () => { flushTrafficToDisk(); stopTorrServer(); });
+process.on('SIGINT', () => { flushTrafficToDisk(); stopTorrServer(); process.exit(0); });
+process.on('SIGTERM', () => { flushTrafficToDisk(); stopTorrServer(); process.exit(0); });;
 
 async function startServer() {
   console.log(`📁 Каталоги сохраняются в: ${CATALOG_DIR}`);
