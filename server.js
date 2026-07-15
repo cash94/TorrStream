@@ -1,4 +1,4 @@
-const version = 'TorrStream.1.0.27';
+const version = 'TorrStream.1.0.28';
 const express = require('express');
 const cors = require('cors');
 const { spawn } = require('child_process');
@@ -1926,7 +1926,49 @@ app.use((req, res, next) => {
 app.use(express.json());
 app.use(compression());
 app.use(express.static('public'));
-//app.use('/hls', express.static(HLS_DIR));
+app.use('/hls', (req, res, next) => {
+  // Пропускаем плейлисты - их не считаем
+  if (req.path.endsWith('.m3u8')) {
+    return next();
+  }
+
+  // Счётчик отправленных байт
+  let bytesWritten = 0;
+  const clientId = req.clientId;
+
+  // Перехватываем res.write — сюда express.static пишет chunks файла
+  const originalWrite = res.write;
+  res.write = function (chunk, encoding, callback) {
+    if (chunk) {
+      bytesWritten += Buffer.isBuffer(chunk)
+        ? chunk.length
+        : Buffer.byteLength(chunk, encoding);
+    }
+    return originalWrite.call(this, chunk, encoding, callback);
+  };
+
+  // Перехватываем res.end — финальный chunk
+  const originalEnd = res.end;
+  res.end = function (chunk, encoding, callback) {
+    if (chunk) {
+      bytesWritten += Buffer.isBuffer(chunk)
+        ? chunk.length
+        : Buffer.byteLength(chunk, encoding);
+    }
+    return originalEnd.call(this, chunk, encoding, callback);
+  };
+
+  // После завершения ответа — добавляем трафик
+  res.on('finish', () => {
+    if (res.statusCode >= 200 && res.statusCode < 300 && bytesWritten > 0) {
+      addClientTraffic(clientId, bytesWritten);
+    }
+  });
+
+  next();
+});
+
+app.use('/hls', express.static(HLS_DIR));
 
 // ============ ЭНДПОИНТЫ ДЛЯ КАТАЛОГОВ ============
 
@@ -2615,6 +2657,259 @@ function getTargetDurationFromPlaylist(playlistPath) {
   return 10; // fallback: 10 секунд
 }
 
+// ============ HLS MASTER PLAYLIST HELPERS (RFC 6381) ============
+
+// Видео-кодеки по RFC 6381
+function videoCodecRFC6381(name, profile, level) {
+  name = (name || '').toLowerCase().trim();
+  profile = (profile || '').toLowerCase().trim();
+  level = parseInt(level) || 0;
+
+  if (['h264', 'avc', 'avc1'].includes(name)) return hlsAVCString(profile, level);
+  if (['hevc', 'h265', 'hev1', 'hvc1'].includes(name)) return hlsHEVCString(profile, level);
+  if (['av1', 'av01'].includes(name)) return hlsAV1String(profile, level);
+  if (['vp9', 'vp09'].includes(name)) return 'vp09.00.10.08';
+  return '';
+}
+
+function hlsAVCString(profile, level) {
+  let pfx = '4240';
+  switch (profile) {
+    case 'high': pfx = '6400'; break;
+    case 'main': pfx = '4d40'; break;
+    case 'baseline':
+    case 'constrained baseline': pfx = '42e0'; break;
+  }
+  if (level <= 0) level = 31;
+  return `avc1.${pfx}${level.toString(16).padStart(2, '0')}`;
+}
+
+function hlsHEVCString(profile, level) {
+  let p = '1.4';
+  if (['main 10', 'main10', 'rext'].includes(profile)) p = '2.4';
+  if (level <= 0) level = 120;
+  return `hvc1.${p}.L${level}.B0`;
+}
+
+function hlsAV1String(profile, level) {
+  let prof = '0';
+  if (profile === 'high') prof = '1';
+  else if (profile === 'professional') prof = '2';
+  if (level <= 0 || level > 31) level = 19;
+  return `av01.${prof}.${level.toString().padStart(2, '0')}M.08`;
+}
+
+// Аудио-кодеки по RFC 6381
+function audioCodecRFC6381(name, profile) {
+  name = (name || '').toLowerCase().trim();
+  profile = (profile || '').toUpperCase();
+
+  if (['aac', 'mp4a'].includes(name)) {
+    if (profile.includes('HE-AAC')) return 'mp4a.40.5';
+    return 'mp4a.40.2';
+  }
+  if (name === 'ac3') return 'ac-3';
+  if (name === 'eac3') return 'ec-3';
+  if (name === 'mp3') return 'mp4a.40.34';
+  if (name === 'opus') return 'Opus';
+  if (name === 'flac') return 'fLaC';
+  if (name === 'alac') return 'alac';
+  if (name === 'truehd') return 'mlpa';
+  if (['dts', 'dca'].includes(name)) {
+    if (profile.includes('HD MA') || profile.includes('HD HRA') || profile.includes('DTS:X')) return 'dtsh';
+    if (profile.includes('EXPRESS')) return 'dtse';
+    return 'dtsc';
+  }
+  return '';
+}
+
+// VIDEO-RANGE (HDR/SDR) — важно чтобы TV включил HDR-режим
+function videoRangeFromProbe(probe) {
+  if (!probe || !probe.streams) return 'SDR';
+  for (const s of probe.streams) {
+    if (s.codec_type === 'video') {
+      const transfer = (s.color_transfer || '').toLowerCase().trim();
+      if (transfer === 'smpte2084') return 'PQ';
+      if (transfer === 'arib-std-b67') return 'HLG';
+      break;
+    }
+  }
+  return 'SDR';
+}
+
+// FRAME-RATE (23.976, 24.000, 25.000, ...)
+function frameRateFromProbe(probe) {
+  if (!probe || !probe.streams) return '';
+  for (const s of probe.streams) {
+    if (s.codec_type === 'video') {
+      const fr = s.avg_frame_rate || s.r_frame_rate || '';
+      const fps = parseFrameRateFraction(fr);
+      if (fps > 0) return fps.toFixed(3);
+      break;
+    }
+  }
+  return '';
+}
+
+function parseFrameRateFraction(fr) {
+  fr = (fr || '').trim();
+  if (!fr || fr === '0/0') return 0;
+  if (fr.includes('/')) {
+    const [numStr, denStr] = fr.split('/');
+    const num = parseFloat(numStr);
+    const den = parseFloat(denStr);
+    if (!isNaN(num) && !isNaN(den) && den !== 0) return num / den;
+  }
+  return parseFloat(fr) || 0;
+}
+
+// Dolby Vision SUPPLEMENTAL-CODECS
+function hlsSupplementalCodecs(probe) {
+  const dovi = doviFromProbe(probe);
+  if (!dovi.ok) return '';
+  let brand = '';
+  if (dovi.compat === 1) brand = 'db1p';      // HDR10 compatible
+  else if (dovi.compat === 4) brand = 'db4h'; // HLG compatible
+  else return '';
+
+  const fourCc = dovi.codec === 'av1' ? 'dav1' : 'dvh1';
+  const prof = dovi.profile.toString().padStart(2, '0');
+  const level = dovi.level.toString().padStart(2, '0');
+  return `${fourCc}.${prof}.${level}/${brand}`;
+}
+
+function doviFromProbe(probe) {
+  if (!probe || !probe.streams) return { ok: false };
+  for (const s of probe.streams) {
+    if (s.codec_type === 'video') {
+      const codec = (s.codec_name || '').toLowerCase();
+      if (s.side_data_list) {
+        for (const sd of s.side_data_list) {
+          if (sd.side_data_type && sd.side_data_type.toUpperCase().includes('DOVI')) {
+            return {
+              profile: probeIntField(sd, 'dv_profile'),
+              level: probeIntField(sd, 'dv_level'),
+              compat: probeIntField(sd, 'dv_bl_signal_compatibility_id'),
+              codec: codec,
+              ok: true
+            };
+          }
+        }
+      }
+      break;
+    }
+  }
+  return { ok: false };
+}
+
+function probeIntField(obj, key) {
+  const v = obj[key];
+  if (typeof v === 'number') return Math.floor(v);
+  if (typeof v === 'string') return parseInt(v) || 0;
+  return 0;
+}
+
+// Оценка битрейта с запасом +10% (для BANDWIDTH)
+function estimateBandwidth(probe) {
+  if (!probe) return 5000000;
+  if (probe.format && probe.format.bit_rate) {
+    const br = parseInt(probe.format.bit_rate);
+    if (!isNaN(br) && br > 0) return Math.floor(br * 1.1);
+  }
+  if (probe.streams && Array.isArray(probe.streams)) {
+    let total = 0;
+    for (const s of probe.streams) {
+      if (s.bit_rate) {
+        const br = parseInt(s.bit_rate);
+        if (!isNaN(br) && br > 0) total += br;
+      }
+    }
+    if (total > 0) return Math.floor(total * 1.1);
+  }
+  return 5000000;
+}
+
+// Получение сырых данных из ffprobe
+function ffprobeJson(inputUrl) {
+  return new Promise((resolve) => {
+    const args = [
+      '-v', 'quiet',
+      '-print_format', 'json',
+      '-show_format',
+      '-show_streams',
+      inputUrl
+    ];
+    const ffprobe = fs.existsSync(FFPROBE_PATH)
+      ? spawn(FFPROBE_PATH, args)
+      : spawn('ffprobe', args);
+
+    let output = '';
+    ffprobe.stdout.on('data', data => output += data.toString());
+    ffprobe.on('close', (code) => {
+      if (code === 0 && output) {
+        try { resolve(JSON.parse(output)); } catch { resolve(null); }
+      } else resolve(null);
+    });
+    ffprobe.on('error', () => resolve(null));
+    setTimeout(() => { ffprobe.kill('SIGKILL'); resolve(null); }, 15000);
+  });
+}
+
+// ============ ГЛАВНАЯ ФУНКЦИЯ: ПОСТРОЕНИЕ MASTER PLAYLIST ============
+// audioMode: 'copy' = многоканальный (реальный кодек), 'aac' = AAC стерео
+function buildMasterPlaylist(probe, mediaPlaylistName = 'playlist.m3u8', audioMode = 'aac', label = 'Default') {
+  const lines = [];
+  lines.push('#EXTM3U');
+  lines.push('#EXT-X-VERSION:6');
+  lines.push('#EXT-X-INDEPENDENT-SEGMENTS');
+
+  let videoStream = null;
+  let audioStream = null;
+  if (probe && probe.streams) {
+    for (const s of probe.streams) {
+      if (s.codec_type === 'video' && !videoStream) videoStream = s;
+      if (s.codec_type === 'audio' && !audioStream) audioStream = s;
+    }
+  }
+
+  const bwBps = estimateBandwidth(probe);
+
+  // Видео-кодек всегда из probe (мы делаем video copy)
+  const videoCodecStr = videoStream
+    ? videoCodecRFC6381(videoStream.codec_name, videoStream.profile, videoStream.level)
+    : '';
+
+  // ⭐ КЛЮЧЕВОЕ ПРАВИЛО: если multiChannel=false → ВСЕГДА AAC
+  let audioCodecStr;
+  if (audioMode === 'copy' && audioStream) {
+    audioCodecStr = audioCodecRFC6381(audioStream.codec_name, audioStream.profile);
+  } else {
+    audioCodecStr = 'mp4a.40.2'; // AAC-LC стерео
+  }
+
+  const codecs = [videoCodecStr, audioCodecStr].filter(Boolean).join(',');
+  const supplementalCodecs = audioMode === 'copy' ? hlsSupplementalCodecs(probe) : '';
+  const videoRange = videoRangeFromProbe(probe);
+  const frameRate = frameRateFromProbe(probe);
+
+  const width = videoStream?.width || 1920;
+  const height = videoStream?.height || 1080;
+
+  // Формируем #EXT-X-STREAM-INF
+  let streamLine = `#EXT-X-STREAM-INF:BANDWIDTH=${bwBps},AVERAGE-BANDWIDTH=${bwBps}`;
+  if (videoRange && videoRange !== 'SDR') streamLine += `,VIDEO-RANGE=${videoRange}`;
+  if (codecs) streamLine += `,CODECS="${codecs}"`;
+  if (supplementalCodecs) streamLine += `,SUPPLEMENTAL-CODECS="${supplementalCodecs}"`;
+  if (width > 0 && height > 0) streamLine += `,RESOLUTION=${width}x${height}`;
+  if (frameRate) streamLine += `,FRAME-RATE=${frameRate}`;
+  streamLine += `,NAME="${label}"`;
+
+  lines.push(streamLine);
+  lines.push(mediaPlaylistName);
+
+  return lines.join('\n') + '\n';
+}
+
 async function createHLSStream(inputUrl, streamId, startTime = null, torrServerUrl = null, audioTrack = null, isSeek = false, multiChannel = false, duration = null, clientId) {
 
   newStream.set(streamId, true);
@@ -2744,7 +3039,7 @@ async function createHLSStream(inputUrl, streamId, startTime = null, torrServerU
       }
     }, 30000);
 
-    ffmpeg.stderr.on('data', data => {
+    ffmpeg.stderr.on('data', async (data) => {
       const output = data.toString();
 
       // === ОТСЛЕЖИВАНИЕ СОЗДАНИЯ СЕГМЕНТОВ И УПРАВЛЕНИЕ БУФЕРОМ ===
@@ -2816,18 +3111,49 @@ async function createHLSStream(inputUrl, streamId, startTime = null, torrServerU
         playlistCreated = true;
         newStream.delete(streamId);
         clearTimeout(processTimeout);
-
         console.log(`[${streamId}] Плейлист создан, продолжаем в фоне`);
 
-        // ============ ДИНАМИЧЕСКИЙ РАСЧЕТ БУФЕРА ============
+        // ============ ДИНАМИЧЕСКИЙ РАСЧЁТ БУФЕРА ============
         const targetDuration = getTargetDurationFromPlaylist(playlistPath);
-        const BUFFER_TOTAL = 90;   // Общий буфер сервера (секунды)
-        const BUFFER_PLAYER = 30;  // Буфер плеера (секунды)
-
+        const BUFFER_TOTAL = 100;
+        const BUFFER_PLAYER = 50;
         const maxSegments = Math.ceil(BUFFER_TOTAL / targetDuration);
         const minSegments = Math.ceil(BUFFER_PLAYER / targetDuration);
-
         console.log(`[${streamId}] 📊 TARGETDURATION=${targetDuration}с → maxSegments=${maxSegments}, minSegments=${minSegments}`);
+
+        // ============ ГЕНЕРАЦИЯ MASTER PLAYLIST ============
+        const masterPlaylistPath = path.join(outputDir, 'master.m3u8');
+        let probe = null;
+
+        try {
+          // Определяем audioMode: 'copy' если multiChannel с реальным кодеком, иначе 'aac'
+          const isAudioCopy = audioMapping.codecArgs.includes('copy');
+          const audioMode = isAudioCopy ? 'copy' : 'aac';
+
+          probe = await ffprobeJson(inputUrl);
+
+          // Человекочитаемая метка качества
+          const h = probe?.streams?.find(s => s.codec_type === 'video')?.height || 0;
+          const label = h >= 2160 ? '4K UHD'
+            : h >= 1080 ? 'Full HD'
+              : h >= 720 ? 'HD'
+                : h >= 480 ? 'SD'
+                  : 'Default';
+
+          const masterContent = buildMasterPlaylist(probe, 'playlist.m3u8', audioMode, label);
+          fs.writeFileSync(masterPlaylistPath, masterContent);
+
+          const streamInfLine = masterContent.split('\n').find(l => l.startsWith('#EXT-X-STREAM-INF'));
+          console.log(`[${streamId}] ✅ Master playlist создан (audioMode=${audioMode}):`);
+          console.log(`[${streamId}]    ${streamInfLine}`);
+        } catch (e) {
+          console.error(`[${streamId}] ❌ Ошибка создания master playlist:`, e.message);
+          // Fallback на минимальный master
+          try {
+            fs.writeFileSync(masterPlaylistPath,
+              `#EXTM3U\n#EXT-X-VERSION:6\n#EXT-X-STREAM-INF:BANDWIDTH=2500000,CODECS="avc1.640028,mp4a.40.2",RESOLUTION=1920x1080\nplaylist.m3u8\n`);
+          } catch (_) { }
+        }
 
         const streamInfo = {
           id: streamId,
@@ -2835,6 +3161,7 @@ async function createHLSStream(inputUrl, streamId, startTime = null, torrServerU
           url: inputUrl,
           outputDir,
           playlistPath,
+          masterPlaylistPath, // 🆕 добавляем
           initPath,
           startTime: Date.now(),
           lastActivity: Date.now(),
@@ -2848,20 +3175,25 @@ async function createHLSStream(inputUrl, streamId, startTime = null, torrServerU
           isPaused: false,
           clearPaused: false,
           timeout: null,
-          // === ДИНАМИЧЕСКИЕ ЗНАЧЕНИЯ БУФЕРА ===
           segmentCount: 0,
           targetDuration: targetDuration,
           maxSegments: maxSegments,
           minSegments: minSegments,
-          isBufferFull: false
+          isBufferFull: false,
+          videoInfo: probe ? {
+            width: probe.streams?.find(s => s.codec_type === 'video')?.width,
+            height: probe.streams?.find(s => s.codec_type === 'video')?.height,
+            codec: probe.streams?.find(s => s.codec_type === 'video')?.codec_name,
+            bandwidth: estimateBandwidth(probe)
+          } : null
         };
-
         activeStreams.set(streamId, streamInfo);
 
         resolve({
           success: true,
           streamId,
-          playlistUrl: `/hls/${streamId}/playlist.m3u8`,
+          playlistUrl: `/hls/${streamId}/master.m3u8`, // 🆕 теперь отдаём master
+          mediaPlaylistUrl: `/hls/${streamId}/playlist.m3u8`, // для отладки
           type: 'hls',
           duration: adjustedDuration,
           originalDuration: duration,
@@ -3725,7 +4057,7 @@ app.post('/hls/stream/seek', async (req, res) => {
       res.json({
         success: true,
         streamId: streamId,
-        playlistUrl: `/hls/${streamId}/playlist.m3u8`,
+        playlistUrl: `/hls/${streamId}/master.m3u8`,
         duration: result.duration,
         originalDuration: result.originalDuration,
         seekOffset: seekTime,
@@ -3746,87 +4078,87 @@ app.post('/hls/stream/seek', async (req, res) => {
   });
 });
 
-app.get('/hls/:streamId/:file', (req, res) => {
-  const { streamId, file } = req.params;
-  const stream = activeStreams.get(streamId);
-  if (stream) {
-    stream.lastActivity = Date.now();
-  }
-  const clientId = req.clientId || getClientId(req);
-  const filePath = path.join(HLS_DIR, streamId, file);
+// app.get('/hls/:streamId/:file', (req, res) => {
+//   const { streamId, file } = req.params;
+//   const stream = activeStreams.get(streamId);
+//   if (stream) {
+//     stream.lastActivity = Date.now();
+//   }
+//   const clientId = req.clientId || getClientId(req);
+//   const filePath = path.join(HLS_DIR, streamId, file);
 
-  if (!filePath.startsWith(HLS_DIR)) {
-    return res.status(403).json({ error: 'Доступ запрещен' });
-  }
+//   if (!filePath.startsWith(HLS_DIR)) {
+//     return res.status(403).json({ error: 'Доступ запрещен' });
+//   }
 
-  fs.access(filePath, fs.constants.F_OK, (err) => {
-    if (err) {
-      console.log(`[${clientId}] [${streamId}] Файл не найден: ${file}`);
-      return res.status(404).json({ error: 'Файл не найден' });
-    }
+//   fs.access(filePath, fs.constants.F_OK, (err) => {
+//     if (err) {
+//       console.log(`[${clientId}] [${streamId}] Файл не найден: ${file}`);
+//       return res.status(404).json({ error: 'Файл не найден' });
+//     }
 
-    // ============ ТОЧНЫЙ УЧЕТ ТРАФИКА ============
-    // Считаем реальный размер файла на диске и добавляем в статистику
-    if (!file.endsWith('.m3u8')) {
-      try {
-        const stats = fs.statSync(filePath);
-        addClientTraffic(clientId, stats.size);
-      } catch (e) { /* Игнорируем ошибки чтения */ }
-    }
+//     // ============ ТОЧНЫЙ УЧЕТ ТРАФИКА ============
+//     // Считаем реальный размер файла на диске и добавляем в статистику
+//     if (!file.endsWith('.m3u8')) {
+//       try {
+//         const stats = fs.statSync(filePath);
+//         addClientTraffic(clientId, stats.size);
+//       } catch (e) { /* Игнорируем ошибки чтения */ }
+//     }
 
-    // const stream = activeStreams.get(streamId);
-    // if (stream && file.endsWith('.m3u8')) {
-    //   if (!stream.clients.has(clientId)) {
-    //     console.log(`[${clientId}] [${streamId}] Новый клиент подключился`);
-    //     stream.clients.add(clientId);
-    //     if (stream.timeout) {
-    //       clearTimeout(stream.timeout);
-    //       stream.timeout = null;
-    //     }
-    //   }
+//     // const stream = activeStreams.get(streamId);
+//     // if (stream && file.endsWith('.m3u8')) {
+//     //   if (!stream.clients.has(clientId)) {
+//     //     console.log(`[${clientId}] [${streamId}] Новый клиент подключился`);
+//     //     stream.clients.add(clientId);
+//     //     if (stream.timeout) {
+//     //       clearTimeout(stream.timeout);
+//     //       stream.timeout = null;
+//     //     }
+//     //   }
 
-    //   req.on('close', () => {
-    //     setTimeout(() => {
-    //       if (stream && stream.clients.has(clientId)) {
-    //         setTimeout(() => {
-    //           if (stream && stream.clients.has(clientId)) {
-    //             stream.clients.delete(clientId);
-    //             console.log(`[${clientId}] [${streamId}] Клиент отключился, осталось: ${stream.clients.size}`);
-    //             if (stream.clients.size === 0) {
-    //               console.log(`[${streamId}] Нет клиентов, остановка через 5с`);
-    //               if (stream.timeout) clearTimeout(stream.timeout);
-    //               stream.timeout = setTimeout(() => {
-    //                 const currentStream = activeStreams.get(streamId);
-    //                 if (currentStream && currentStream.clients.size === 0) {
-    //                   console.log(`[${streamId}] Останавливаем FFmpeg`);
-    //                   if (currentStream.process) {
-    //                     killFfmpegProcess(currentStream.process, streamId);
-    //                   }
-    //                   activeStreams.delete(streamId);
-    //                   cleanupStreamDir(streamId, currentStream.outputDir);
-    //                 }
-    //               }, 5000);
-    //             }
-    //           }
-    //         }, 2000);
-    //       }
-    //     }, 1000);
-    //   });
-    // }
+//     //   req.on('close', () => {
+//     //     setTimeout(() => {
+//     //       if (stream && stream.clients.has(clientId)) {
+//     //         setTimeout(() => {
+//     //           if (stream && stream.clients.has(clientId)) {
+//     //             stream.clients.delete(clientId);
+//     //             console.log(`[${clientId}] [${streamId}] Клиент отключился, осталось: ${stream.clients.size}`);
+//     //             if (stream.clients.size === 0) {
+//     //               console.log(`[${streamId}] Нет клиентов, остановка через 5с`);
+//     //               if (stream.timeout) clearTimeout(stream.timeout);
+//     //               stream.timeout = setTimeout(() => {
+//     //                 const currentStream = activeStreams.get(streamId);
+//     //                 if (currentStream && currentStream.clients.size === 0) {
+//     //                   console.log(`[${streamId}] Останавливаем FFmpeg`);
+//     //                   if (currentStream.process) {
+//     //                     killFfmpegProcess(currentStream.process, streamId);
+//     //                   }
+//     //                   activeStreams.delete(streamId);
+//     //                   cleanupStreamDir(streamId, currentStream.outputDir);
+//     //                 }
+//     //               }, 5000);
+//     //             }
+//     //           }
+//     //         }, 2000);
+//     //       }
+//     //     }, 1000);
+//     //   });
+//     // }
 
-    if (file.endsWith('.m3u8')) {
-      res.setHeader('Content-Type', 'application/vnd.apple.mpegurl');
-      res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
-      res.setHeader('Pragma', 'no-cache');
-      res.setHeader('Expires', '0');
-    } else if (file.endsWith('.mp4')) {
-      res.setHeader('Content-Type', 'video/mp4');
-      res.setHeader('Cache-Control', 'public, max-age=60');
-    }
+//     if (file.endsWith('.m3u8')) {
+//       res.setHeader('Content-Type', 'application/vnd.apple.mpegurl');
+//       res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+//       res.setHeader('Pragma', 'no-cache');
+//       res.setHeader('Expires', '0');
+//     } else if (file.endsWith('.mp4')) {
+//       res.setHeader('Content-Type', 'video/mp4');
+//       res.setHeader('Cache-Control', 'public, max-age=60');
+//     }
 
-    res.sendFile(filePath);
-  });
-});
+//     res.sendFile(filePath);
+//   });
+// });
 
 app.get('/hls/status/:streamId', (req, res) => {
   const clientId = getClientId(req);
