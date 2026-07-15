@@ -2888,7 +2888,7 @@ function buildMasterPlaylist(probe, mediaPlaylistName = 'playlist.m3u8', audioMo
   }
 
   const codecs = [videoCodecStr, audioCodecStr].filter(Boolean).join(',');
-  const supplementalCodecs = audioMode === 'copy' ? hlsSupplementalCodecs(probe) : '';
+  const supplementalCodecs = hlsSupplementalCodecs(probe);
   const videoRange = videoRangeFromProbe(probe);
   const frameRate = frameRateFromProbe(probe);
 
