@@ -1,4 +1,4 @@
-const version = 'TorrStream.1.0.28';
+const version = 'TorrStream.1.0.29';
 const express = require('express');
 const cors = require('cors');
 const { spawn } = require('child_process');
