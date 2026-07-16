@@ -1,4 +1,4 @@
-const version = 'TorrStream.1.0.29';
+const version = 'TorrStream.1.0.30';
 const express = require('express');
 const cors = require('cors');
 const { spawn } = require('child_process');
@@ -94,6 +94,7 @@ const SYNC_DIR = path.join(APP_DIR, 'sync');
 const TMDB_CACHE_DIR = path.join(APP_DIR, 'tmdbCache');
 const TMDB_DETAIL_CACHE_DIR = path.join(APP_DIR, 'tmdbCacheDetails');
 const TRAFFIC_DIR = path.join(APP_DIR, 'traffic');
+const SUBTITLE_PREFS_DIR = path.join(APP_DIR, 'subtitlePrefs');
 
 async function createMacOsRamDisk() {
   const RAMDISK_NAME = 'VidaaRAMDisk';
@@ -192,6 +193,7 @@ if (!fs.existsSync(SYNC_DIR)) fs.mkdirSync(SYNC_DIR, { recursive: true });
 if (!fs.existsSync(TMDB_CACHE_DIR)) fs.mkdirSync(TMDB_CACHE_DIR, { recursive: true });
 if (!fs.existsSync(TMDB_DETAIL_CACHE_DIR)) fs.mkdirSync(TMDB_DETAIL_CACHE_DIR, { recursive: true });
 if (!fs.existsSync(TRAFFIC_DIR)) fs.mkdirSync(TRAFFIC_DIR, { recursive: true });
+if (!fs.existsSync(SUBTITLE_PREFS_DIR)) fs.mkdirSync(SUBTITLE_PREFS_DIR, { recursive: true });
 
 const catalogsCache = new Map();
 const tmdbCache = new Map();
@@ -2857,11 +2859,15 @@ function ffprobeJson(inputUrl) {
 
 // ============ ГЛАВНАЯ ФУНКЦИЯ: ПОСТРОЕНИЕ MASTER PLAYLIST ============
 // audioMode: 'copy' = многоканальный (реальный кодек), 'aac' = AAC стерео
-function buildMasterPlaylist(probe, mediaPlaylistName = 'playlist.m3u8', audioMode = 'aac', label = 'Default') {
+function buildMasterPlaylist(probe, mediaPlaylistName = 'playlist.m3u8', audioMode = 'aac', label = 'Default', hasSubtitles = false) {
   const lines = [];
   lines.push('#EXTM3U');
   lines.push('#EXT-X-VERSION:6');
   lines.push('#EXT-X-INDEPENDENT-SEGMENTS');
+
+  if (hasSubtitles) {
+    lines.push('#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs",NAME="Subtitles",DEFAULT=YES,AUTOSELECT=YES,LANGUAGE="und",URI="subtitles.m3u8"');
+  }
 
   let videoStream = null;
   let audioStream = null;
@@ -2902,6 +2908,7 @@ function buildMasterPlaylist(probe, mediaPlaylistName = 'playlist.m3u8', audioMo
   if (supplementalCodecs) streamLine += `,SUPPLEMENTAL-CODECS="${supplementalCodecs}"`;
   if (width > 0 && height > 0) streamLine += `,RESOLUTION=${width}x${height}`;
   if (frameRate) streamLine += `,FRAME-RATE=${frameRate}`;
+  if (hasSubtitles) streamLine += `,SUBTITLES="subs"`;
   streamLine += `,NAME="${label}"`;
 
   lines.push(streamLine);
@@ -2910,7 +2917,7 @@ function buildMasterPlaylist(probe, mediaPlaylistName = 'playlist.m3u8', audioMo
   return lines.join('\n') + '\n';
 }
 
-async function createHLSStream(inputUrl, streamId, startTime = null, torrServerUrl = null, audioTrack = null, isSeek = false, multiChannel = false, duration = null, clientId) {
+async function createHLSStream(inputUrl, streamId, startTime = null, torrServerUrl = null, audioTrack = null, isSeek = false, multiChannel = false, duration = null, clientId, subTrack = null) {
 
   newStream.set(streamId, true);
 
@@ -2985,7 +2992,7 @@ async function createHLSStream(inputUrl, streamId, startTime = null, torrServerU
 
   ffmpegArgs.push('-map', '0:v:0');
   ffmpegArgs.push('-map', audioMapping.mapArg);
-  ffmpegArgs.push('-map', '-0:s');
+  //ffmpegArgs.push('-map', '-0:s');
 
   ffmpegArgs.push(
     '-map_metadata', '-1',
@@ -2994,9 +3001,9 @@ async function createHLSStream(inputUrl, streamId, startTime = null, torrServerU
     '-codec:v:0', 'copy',
     ...audioMapping.codecArgs,
     '-movflags', '+faststart',
-    '-start_at_zero',
-    '-copyts',
-    '-avoid_negative_ts', 'disabled',
+    //'-start_at_zero',
+    //'-copyts',
+    //'-avoid_negative_ts', 'disabled',
     '-max_muxing_queue_size', '1024',
     '-f', 'hls',
     //'-max_delay', '2000000',
@@ -3015,6 +3022,26 @@ async function createHLSStream(inputUrl, streamId, startTime = null, torrServerU
     //'-hls_segment_options', 'movflags=+frag_discont',
     '-y', playlistPath
   );
+
+  // === УСЛОВНАЯ ГЕНЕРАЦИЯ СУБТИТРОВ ===
+  if (subTrack !== null) {
+    // === ПРЕДВАРИТЕЛЬНО СОЗДАЁМ ПУСТОЙ ПЛЕЙЛИСТ СУБТИТРОВ ===
+    const subPlaylistPath = path.join(outputDir, 'subtitles.m3u8');
+    fs.writeFileSync(subPlaylistPath,
+      '#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-PLAYLIST-TYPE:EVENT\n'
+    );
+
+    ffmpegArgs.push(
+      '-map', `0:s:${subTrack}`,
+      '-c:s', 'webvtt',
+      '-f', 'segment',
+      '-segment_time', '2',
+      '-segment_list', path.join(outputDir, 'subtitles.m3u8'),
+      '-segment_list_type', 'm3u8',
+      '-segment_list_flags', '+live',
+      path.join(outputDir, 'sub_%03d.vtt')
+    );
+  }
 
   console.log(`[${streamId}] FFmpeg args:`, ffmpegArgs.join(' '));
 
@@ -3140,7 +3167,7 @@ async function createHLSStream(inputUrl, streamId, startTime = null, torrServerU
                 : h >= 480 ? 'SD'
                   : 'Default';
 
-          const masterContent = buildMasterPlaylist(probe, 'playlist.m3u8', audioMode, label);
+          const masterContent = buildMasterPlaylist(probe, 'playlist.m3u8', audioMode, label, subTrack !== null);
           fs.writeFileSync(masterPlaylistPath, masterContent);
 
           const streamInfLine = masterContent.split('\n').find(l => l.startsWith('#EXT-X-STREAM-INF'));
@@ -3964,6 +3991,7 @@ app.get('/hls/stream', async (req, res) => {
   const durationParam = req.query.duration || req.query.duration || req.query.duration;
   const audioTrack = req.query.audio ? parseInt(req.query.audio) : null;
   const multiChannel = req.query.multiChannel === 'true' || req.query.multiChannel === '1';
+  const subTrack = req.query.sub && req.query.sub != -1 ? parseInt(req.query.sub) : null;
   const clientId = getClientId(req);
 
   if (!videoUrl) return res.status(400).json({ error: 'URL не указан' });
@@ -3990,7 +4018,7 @@ app.get('/hls/stream', async (req, res) => {
   try {
     const client = getClientFromCache(clientId);
     const torrServerUrl = client?.torrentServer?.url || null;
-    const result = await createHLSStream(decodedUrl, streamId, startTime, torrServerUrl, audioTrack, false, multiChannel, duration, clientId);
+    const result = await createHLSStream(decodedUrl, streamId, startTime, torrServerUrl, audioTrack, false, multiChannel, duration, clientId, subTrack);
     result.clientId = clientId;
     result.audioTrack = audioTrack;
     result.multiChannel = multiChannel;
@@ -4002,7 +4030,7 @@ app.get('/hls/stream', async (req, res) => {
 });
 
 app.post('/hls/stream/seek', async (req, res) => {
-  const { streamId, seekTime, duration } = req.body;
+  const { streamId, seekTime, duration, sub } = req.body;
   const clientId = getClientId(req);
 
   if (!streamId || seekTime === undefined || seekTime === null) {
@@ -4022,8 +4050,8 @@ app.post('/hls/stream/seek', async (req, res) => {
     const audioTrack = oldStream.audioTrack;
     const multiChannel = oldStream.multiChannel || false;
     const oldOutputDir = oldStream.outputDir;
-
-    let durationTime = parseFloat(duration);
+    const subTrack = sub != -1 ? parseInt(sub) : null;
+    const durationTime = parseFloat(duration);
 
     console.log(`[${clientId}] [SEEK] Текущих клиентов: ${clients.size}, аудиодорожка: ${audioTrack}, многоканальный: ${multiChannel}`);
 
@@ -4046,7 +4074,7 @@ app.post('/hls/stream/seek', async (req, res) => {
       const client = getClientFromCache(clientId);
       const torrServerUrl = client?.torrentServer?.url || null;
 
-      const result = await createHLSStream(videoUrl, streamId, seekTime, torrServerUrl, audioTrack, true, multiChannel, durationTime);
+      const result = await createHLSStream(videoUrl, streamId, seekTime, torrServerUrl, audioTrack, true, multiChannel, durationTime, clientId, subTrack);
 
       const newStream = activeStreams.get(streamId);
       if (newStream) {
@@ -4063,7 +4091,8 @@ app.post('/hls/stream/seek', async (req, res) => {
         seekOffset: seekTime,
         audioTrack: audioTrack,
         multiChannel: multiChannel,
-        clientId
+        clientId,
+        sub
       });
 
     } catch (error) {
@@ -4956,6 +4985,74 @@ app.get('/api/traffic/client/:clientId', (req, res) => {
     totalFormatted: formatBytes(totalBytes),
     history: months
   });
+});
+
+// ============ ЭНДПОИНТЫ ДЛЯ СУБТИТРОВ ============
+function getSubtitlePrefFromCache(clientId, hash, fileId) {
+  const key = `${clientId}_${hash}_${fileId}`;
+  const subtitlePrefPath = path.join(SUBTITLE_PREFS_DIR, `${key}.json`);
+  try {
+    if (fs.existsSync(subtitlePrefPath)) {
+      const data = JSON.parse(fs.readFileSync(subtitlePrefPath, 'utf8'));
+      return data;
+    }
+  } catch (e) {
+    console.error(`Ошибка чтения предпочтения субтитров ${key}:`, e.message);
+  }
+  return null;
+}
+
+function saveSubtitlePrefToCache(clientId, hash, fileId, subtitleTrack) {
+  const key = `${clientId}_${hash}_${fileId}`;
+  const subtitlePrefPath = path.join(SUBTITLE_PREFS_DIR, `${key}.json`);
+  const tempPath = subtitlePrefPath + '.tmp';
+  const subtitlePrefData = {
+    clientId,
+    hash,
+    fileId,
+    subtitleTrack,
+    timestamp: Date.now()
+  };
+  try {
+    fs.writeFileSync(tempPath, JSON.stringify(subtitlePrefData, null, 2));
+    fs.renameSync(tempPath, subtitlePrefPath);
+  } catch (e) {
+    console.error(`Ошибка сохранения предпочтения субтитров ${key}:`, e.message);
+  }
+}
+
+app.post('/api/subtitle/pref/save', (req, res) => {
+  const clientId = getClientId(req);
+  const { hash, fileId, subtitleTrack } = req.body;
+  if (!hash || !fileId || subtitleTrack === undefined) {
+    return res.status(400).json({ error: 'Требуется hash, fileId и subtitleTrack' });
+  }
+  saveSubtitlePrefToCache(clientId, hash, fileId, subtitleTrack);
+  res.json({
+    success: true,
+    message: 'Предпочтение субтитров сохранено'
+  });
+});
+
+app.get('/api/subtitle/pref/get', (req, res) => {
+  const clientId = getClientId(req);
+  const { hash, fileId } = req.query;
+  if (!hash || !fileId) {
+    return res.status(400).json({ error: 'Требуется hash и fileId' });
+  }
+  const pref = getSubtitlePrefFromCache(clientId, hash, fileId);
+  if (pref) {
+    res.json({
+      success: true,
+      subtitleTrack: pref.subtitleTrack,
+      timestamp: pref.timestamp
+    });
+  } else {
+    res.json({
+      success: true,
+      subtitleTrack: -1
+    });
+  }
 });
 
 app.get('/status', async (req, res) => {
