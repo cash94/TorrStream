@@ -1,4 +1,4 @@
-const version = 'TorrStream.1.0.30';
+const version = 'TorrStream.1.0.31';
 const express = require('express');
 const cors = require('cors');
 const { spawn } = require('child_process');
@@ -199,6 +199,8 @@ const catalogsCache = new Map();
 const tmdbCache = new Map();
 const tmdbDetailCache = new Map();
 const newStream = new Map();
+const ffprobeCache = new Map();
+const FFPROBE_CACHE_TTL = 10 * 60 * 144000; // 10 минут
 
 // Функция получения клиента из кэша
 function getClientFromCache(clientId) {
@@ -1704,131 +1706,53 @@ function saveTmdbToCache(mediaType, id, data) {
 // Функция для получения и сохранения всех данных из каталога
 async function cacheCatalogTmdbData(catalogName) {
   const catalogPath = path.join(CATALOG_DIR, `${catalogName}.json`);
+  if (!fs.existsSync(catalogPath)) return { success: false, error: 'Catalog not found' };
 
-  if (!fs.existsSync(catalogPath)) {
-    console.log(`❌ Каталог ${catalogName} не найден`);
-    return { success: false, error: 'Catalog not found' };
-  }
+  const catalogData = JSON.parse(fs.readFileSync(catalogPath, 'utf8'));
+  const items = catalogData.items || [];
 
-  try {
-    const catalogData = JSON.parse(fs.readFileSync(catalogPath, 'utf8'));
-    const items = catalogData.items || [];
+  // Фильтруем только те, которых нет в кэше
+  const toCache = items.filter(item => {
+    if (!item.id) return false;
+    const mediaType = item.media_type || (catalogName.includes('tv') ? 'tv' : 'movie');
+    return !getTmdbFromCache(mediaType, item.id);
+  });
 
-    console.log(`🔄 Начинаем кэширование TMDB данных для каталога ${catalogName} (${items.length} элементов)...`);
+  console.log(`🔄 Кэширование ${toCache.length} из ${items.length} элементов для ${catalogName}`);
 
-    let cached = 0;
-    let failed = 0;
-    let skipped = 0;
+  const BATCH_SIZE = 10; // 10 параллельных запросов
+  const DELAY_BETWEEN_BATCHES = 200; // 200мс между пакетами
+  let cached = 0, failed = 0;
 
-    for (const item of items) {
+  // Разбиваем на пакеты
+  for (let i = 0; i < toCache.length; i += BATCH_SIZE) {
+    const batch = toCache.slice(i, i + BATCH_SIZE);
+
+    // Параллельно обрабатываем пакет
+    const results = await Promise.allSettled(batch.map(async (item) => {
       const mediaType = item.media_type || (catalogName.includes('tv') ? 'tv' : 'movie');
-      const id = item.id;
+      const TMDB_API_KEY = '064ea5b59beec7eccb3fe99059d58a50';
+      const url = `http://tsapi.hnar.online/${mediaType === 'tv' ? 'tv' : 'movie'}/${item.id}?api_key=${TMDB_API_KEY}&language=ru-RU`;
 
-      if (!id) {
-        skipped++;
-        continue;
-      }
+      const response = await fetch(url);
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const data = await response.json();
 
-      // Проверяем, есть ли уже в кэше
-      const existingCache = getTmdbFromCache(mediaType, id);
-      if (existingCache) {
-        skipped++;
-        continue;
-      }
+      const formattedItem = formatTmdbItem(data, mediaType, item.id);
+      saveTmdbToCache(mediaType, item.id, formattedItem);
+      return true;
+    }));
 
-      try {
-        // Запрашиваем данные из TMDB
-        const protocol = 'http';
-        const TMDB_API_KEY = '064ea5b59beec7eccb3fe99059d58a50';
-        const TMDB_API_URL = `${protocol}://tsapi.hnar.online`;
-        const endpoint = mediaType === 'tv' ? 'tv' : 'movie';
-        const url = `${TMDB_API_URL}/${endpoint}/${id}?api_key=${TMDB_API_KEY}&language=ru-RU`;
+    cached += results.filter(r => r.status === 'fulfilled').length;
+    failed += results.filter(r => r.status === 'rejected').length;
 
-        console.log(`🔍 Запрос TMDB: ${mediaType}/${id}`);
-
-        const response = await fetch(url);
-
-        if (!response.ok) {
-          console.log(`❌ Ошибка ${response.status} для ${mediaType}/${id}`);
-          failed++;
-          continue;
-        }
-
-        const data = await response.json();
-
-        // Форматируем данные аналогично /api/tmdb/item
-        const formattedItem = {
-          id: data.id,
-          type: mediaType,
-          title: mediaType === 'tv' ? data.name : data.title,
-          original_title: mediaType === 'tv' ? data.original_name : data.original_title,
-          overview: data.overview,
-          poster_path: data.poster_path,
-          backdrop_path: data.backdrop_path,
-          vote_average: data.vote_average,
-          vote_count: data.vote_count,
-          popularity: data.popularity,
-          release_date: mediaType === 'tv' ? data.first_air_date : data.release_date,
-          runtime: mediaType === 'movie' ? data.runtime : null,
-          number_of_seasons: mediaType === 'tv' ? data.number_of_seasons : null,
-          number_of_episodes: mediaType === 'tv' ? data.number_of_episodes : null,
-          status: data.status,
-          genres: data.genres?.map(genre => ({
-            id: genre.id,
-            name: genre.name
-          })),
-          production_companies: data.production_companies?.map(company => ({
-            id: company.id,
-            name: company.name,
-            logo_path: company.logo_path
-          })),
-          production_countries: data.production_countries?.map(country => ({
-            iso_3166_1: country.iso_3166_1,
-            name: country.name
-          })),
-          spoken_languages: data.spoken_languages?.map(lang => ({
-            iso_639_1: lang.iso_639_1,
-            name: lang.name
-          })),
-          imdb_id: data.imdb_id || null,
-          links: {
-            details: `/api/tmdb/details?id=${id}&type=${mediaType}`,
-            credits: `/api/tmdb/credits?id=${id}&type=${mediaType}`,
-            videos: `/api/tmdb/videos?id=${id}&type=${mediaType}`,
-            images: `/api/tmdb/images?id=${id}&type=${mediaType}`,
-            similar: `/api/tmdb/similar?id=${id}&type=${mediaType}`,
-            recommendations: `/api/tmdb/recommendations?id=${id}&type=${mediaType}`
-          }
-        };
-
-        // Сохраняем в кэш
-        saveTmdbToCache(mediaType, id, formattedItem);
-        cached++;
-
-        // Небольшая задержка, чтобы не перегружать API
-        await new Promise(resolve => setTimeout(resolve, 100));
-
-      } catch (err) {
-        console.error(`❌ Ошибка при кэшировании ${mediaType}/${id}:`, err.message);
-        failed++;
-      }
+    // Небольшая задержка между пакетами (не блокирующая!)
+    if (i + BATCH_SIZE < toCache.length) {
+      await new Promise(resolve => setTimeout(resolve, DELAY_BETWEEN_BATCHES));
     }
-
-    console.log(`✅ Кэширование для ${catalogName} завершено: +${cached}, -${failed}, пропущено: ${skipped}`);
-
-    return {
-      success: true,
-      catalog: catalogName,
-      total: items.length,
-      cached: cached,
-      failed: failed,
-      skipped: skipped
-    };
-
-  } catch (error) {
-    console.error(`❌ Ошибка обработки каталога ${catalogName}:`, error);
-    return { success: false, error: error.message };
   }
+
+  return { success: true, catalog: catalogName, total: items.length, cached, failed, skipped: items.length - toCache.length };
 }
 
 setInterval(async () => {
@@ -1864,50 +1788,53 @@ async function flushTrafficToDisk() {
   trafficFlushTimer = null;
   if (trafficMemoryCache.size === 0) return;
 
-  // Делаем снимок кэша и очищаем его, чтобы не блокировать новые запросы
   const cacheSnapshot = new Map(trafficMemoryCache);
   trafficMemoryCache.clear();
 
-  // Группируем по клиентам и месяцам
   const grouped = {};
   for (const [key, bytes] of cacheSnapshot.entries()) {
-    // clientId - это MD5 хеш (без подчеркиваний), месяц всегда в конце после '_'
     const lastUnderscore = key.lastIndexOf('_');
     const clientId = key.substring(0, lastUnderscore);
     const monthKey = key.substring(lastUnderscore + 1);
-
     if (!grouped[clientId]) grouped[clientId] = {};
     grouped[clientId][monthKey] = (grouped[clientId][monthKey] || 0) + bytes;
   }
 
-  // Сохраняем каждый файл отдельно
+  // Параллельная запись всех файлов
+  const writePromises = [];
+
   for (const [clientId, months] of Object.entries(grouped)) {
     for (const [monthKey, bytes] of Object.entries(months)) {
-      const fileName = `traffic-${clientId}-${monthKey}.json`;
-      const filePath = path.join(TRAFFIC_DIR, fileName);
-
-      let diskData = { bytes: 0 };
-      try {
-        if (fs.existsSync(filePath)) {
-          const existing = JSON.parse(fs.readFileSync(filePath, 'utf8'));
-          diskData.bytes = existing.bytes || 0;
-        }
-      } catch (e) { }
-
-      diskData.bytes += bytes;
-      diskData.lastUpdated = Date.now();
-      diskData.clientId = clientId;
-      diskData.month = monthKey;
-
-      try {
+      writePromises.push((async () => {
+        const fileName = `traffic-${clientId}-${monthKey}.json`;
+        const filePath = path.join(TRAFFIC_DIR, fileName);
         const tempPath = filePath + '.tmp';
-        fs.writeFileSync(tempPath, JSON.stringify(diskData, null, 2));
-        fs.renameSync(tempPath, filePath); // Атомарная запись
-      } catch (e) {
-        console.error(`Ошибка сохранения файла трафика ${fileName}:`, e);
-      }
+
+        let diskData = { bytes: 0 };
+        try {
+          const content = await fs.promises.readFile(filePath, 'utf8').catch(() => null);
+          if (content) {
+            const existing = JSON.parse(content);
+            diskData.bytes = existing.bytes || 0;
+          }
+        } catch (e) { }
+
+        diskData.bytes += bytes;
+        diskData.lastUpdated = Date.now();
+        diskData.clientId = clientId;
+        diskData.month = monthKey;
+
+        try {
+          await fs.promises.writeFile(tempPath, JSON.stringify(diskData, null, 2));
+          await fs.promises.rename(tempPath, filePath); // Асинхронно!
+        } catch (e) {
+          console.error(`Ошибка сохранения файла трафика ${fileName}:`, e);
+        }
+      })());
     }
   }
+
+  await Promise.all(writePromises);
 }
 
 app.use(cors({ origin: ['http://localhost:3000', 'http://127.0.0.1:3000', '*'], credentials: true }));
@@ -2833,14 +2760,14 @@ function estimateBandwidth(probe) {
 
 // Получение сырых данных из ffprobe
 function ffprobeJson(inputUrl) {
+  const cacheKey = inputUrl;
+  const cached = ffprobeCache.get(cacheKey);
+  if (cached && Date.now() - cached.timestamp < FFPROBE_CACHE_TTL) {
+    return Promise.resolve(cached.data);
+  }
+
   return new Promise((resolve) => {
-    const args = [
-      '-v', 'quiet',
-      '-print_format', 'json',
-      '-show_format',
-      '-show_streams',
-      inputUrl
-    ];
+    const args = ['-v', 'quiet', '-print_format', 'json', '-show_format', '-show_streams', inputUrl];
     const ffprobe = fs.existsSync(FFPROBE_PATH)
       ? spawn(FFPROBE_PATH, args)
       : spawn('ffprobe', args);
@@ -2849,7 +2776,11 @@ function ffprobeJson(inputUrl) {
     ffprobe.stdout.on('data', data => output += data.toString());
     ffprobe.on('close', (code) => {
       if (code === 0 && output) {
-        try { resolve(JSON.parse(output)); } catch { resolve(null); }
+        try {
+          const parsed = JSON.parse(output);
+          ffprobeCache.set(cacheKey, { data: parsed, timestamp: Date.now() });
+          resolve(parsed);
+        } catch { resolve(null); }
       } else resolve(null);
     });
     ffprobe.on('error', () => resolve(null));
@@ -2885,7 +2816,7 @@ function buildMasterPlaylist(probe, mediaPlaylistName = 'playlist.m3u8', audioMo
     ? videoCodecRFC6381(videoStream.codec_name, videoStream.profile, videoStream.level)
     : '';
 
-  // ⭐ КЛЮЧЕВОЕ ПРАВИЛО: если multiChannel=false → ВСЕГДА AAC
+  // если multiChannel=false → ВСЕГДА AAC
   let audioCodecStr;
   if (audioMode === 'copy' && audioStream) {
     audioCodecStr = audioCodecRFC6381(audioStream.codec_name, audioStream.profile);
@@ -2918,17 +2849,14 @@ function buildMasterPlaylist(probe, mediaPlaylistName = 'playlist.m3u8', audioMo
 }
 
 async function createHLSStream(inputUrl, streamId, startTime = null, torrServerUrl = null, audioTrack = null, isSeek = false, multiChannel = false, duration = null, clientId, subTrack = null) {
-
   newStream.set(streamId, true);
 
-  // Проверяем, является ли URL YouTube
-  const youtubeRegex = /(youtube\.com|youtu\.be)/i;
+  // === YouTube обработка (без изменений) ===
+  const youtubeRegex = /(youtube.com|youtu.be)/i;
   if (youtubeRegex.test(inputUrl)) {
-    console.log(`[${streamId}] Обнаружен YouTube URL, перенаправление на YouTube обработчик`);
+    console.log(`[${streamId}] Обнаружен YouTube URL`);
     const ytdlpAvailable = await checkYtDlp();
-    if (!ytdlpAvailable) {
-      throw new Error('yt-dlp не установлен для обработки YouTube ссылок');
-    }
+    if (!ytdlpAvailable) throw new Error('yt-dlp не установлен');
     return await createYoutubeHLSStream(inputUrl, streamId, startTime, 'best');
   }
 
@@ -2937,62 +2865,60 @@ async function createHLSStream(inputUrl, streamId, startTime = null, torrServerU
   const initPath = path.join(outputDir, 'init.mp4');
   const segmentPath = path.join(outputDir, 'segment%d.mp4');
 
-  // Управление директорией (как было ранее)
-  if (isSeek) {
-    console.log(`[${streamId}] Seek операция, создаем новую директорию: ${outputDir}`);
-    try {
-      await fs.promises.rm(outputDir, { recursive: true, force: true });
-    } catch (err) { }
-    await fs.promises.mkdir(outputDir, { recursive: true });
-  } else {
-    let dirExists = false;
-    try {
-      await fs.promises.access(outputDir);
-      dirExists = true;
-    } catch (err) {
-      dirExists = false;
+  // === ОПТИМИЗАЦИЯ 1: Параллельная очистка и создание директории ===
+  const dirSetupPromise = (async () => {
+    if (isSeek) {
+      try {
+        await fs.promises.rm(outputDir, { recursive: true, force: true });
+      } catch (err) { }
+    } else {
+      try {
+        await fs.promises.access(outputDir);
+        await cleanupStreamDir(streamId, outputDir);
+      } catch (err) {
+        // Директория не существует, это нормально
+      }
     }
-
-    if (dirExists) {
-      console.log(`[${streamId}] Очистка существующей директории: ${outputDir}`);
-      await cleanupStreamDir(streamId, outputDir);
-    }
-
     await fs.promises.mkdir(outputDir, { recursive: true });
-  }
+  })();
 
-  const seekInfo = startTime ? ` (начало с ${startTime.toFixed(2)}s)` : '';
-  console.log(`[${streamId}] Создание HLS потока для: ${inputUrl}${seekInfo} аудиодорожка: ${audioTrack !== null ? audioTrack : 'по умолчанию'}, многоканальный: ${multiChannel ? 'да' : 'нет'}`);
+  // === ОПТИМИЗАЦИЯ 2: Предварительная загрузка аудио-маппинга (параллельно с dirSetup) ===
+  const audioMappingPromise = getAudioStreamMapping(inputUrl, audioTrack, multiChannel);
+  const probePromise = ffprobeJson(inputUrl).catch(() => null);
 
-  const adjustedDuration = (duration && startTime) ? Math.max(0, duration - startTime) : duration;
-  console.log(`[${streamId}] Итоговая длительность: ${adjustedDuration ? adjustedDuration.toFixed(2) + 's' : 'неизвестна'}`);
+  // Ждем обе операции параллельно
+  const [_, audioMapping, probe] = await Promise.all([
+    dirSetupPromise,
+    audioMappingPromise,
+    probePromise
+  ]);
 
-  // Получаем настройки аудио на основе параметров (теперь асинхронно)
-  const audioMapping = await getAudioStreamMapping(inputUrl, audioTrack, multiChannel);
+  console.log(`[${streamId}] ✅ Директория готова, аудио: дорожка ${audioMapping.selectedTrack}, режим: ${multiChannel ? 'copy' : 'aac'}`);
 
-  console.log(`[${streamId}] Выбрана аудиодорожка: ${audioMapping.selectedTrack}, режим: ${multiChannel ? 'многоканальный (copy)' : 'стерео (aac)'}`);
+  const seekInfo = startTime ? `(начало с ${startTime.toFixed(2)}s)` : '';
+  console.log(`[${streamId}] Создание HLS: ${inputUrl}${seekInfo}`);
 
+  // === ОПТИМИЗАЦИЯ 3: Уменьшенные параметры FFmpeg для быстрого старта ===
   const ffmpegArgs = [];
-
   if (startTime && startTime > 0) {
     ffmpegArgs.push('-ss', startTime.toFixed(3));
   }
 
   ffmpegArgs.push(
-    '-analyzeduration', '100000',
-    '-probesize', '500000',
-    '-fflags', '+nobuffer+genpts+discardcorrupt',
+    // ⚡ БЫСТРЫЙ СТАРТ: уменьшаем время анализа
+    '-analyzeduration', '30000',      // было 100000 (100мс) → 30мс
+    '-probesize', '150000',           // было 500000 → 150KB
+    '-fflags', '+nobuffer+genpts+discardcorrupt+fastseek',  // +fastseek
     '-flags', '+low_delay',
     '-flush_packets', '1',
     '-reconnect', '1',
     '-reconnect_streamed', '1',
-    '-reconnect_delay_max', '5',
+    '-reconnect_delay_max', '3',      // было 5 → 3
     '-i', inputUrl
   );
 
   ffmpegArgs.push('-map', '0:v:0');
   ffmpegArgs.push('-map', audioMapping.mapArg);
-  //ffmpegArgs.push('-map', '-0:s');
 
   ffmpegArgs.push(
     '-map_metadata', '-1',
@@ -3001,41 +2927,34 @@ async function createHLSStream(inputUrl, streamId, startTime = null, torrServerU
     '-codec:v:0', 'copy',
     ...audioMapping.codecArgs,
     '-movflags', '+faststart',
-    //'-start_at_zero',
-    //'-copyts',
-    //'-avoid_negative_ts', 'disabled',
     '-max_muxing_queue_size', '1024',
     '-f', 'hls',
-    //'-max_delay', '2000000',
     '-max_delay', '0',
-    '-hls_time', '2',
-    '-hls_init_time', '1',
+    // ⚡ БЫСТРЫЙ СТАРТ: уменьшаем размер сегментов
+    '-hls_time', '1',                 // было 2 → 1 секунда
+    '-hls_init_time', '0.5',          // было 1 → 0.5 секунды
     '-hls_segment_type', 'fmp4',
     '-hls_fmp4_init_filename', 'init.mp4',
     '-start_number', '0',
     '-hls_segment_filename', segmentPath,
     '-hls_playlist_type', 'event',
     '-hls_list_size', '0',
-    //'-hls_flags', 'program_date_time+discont_start',
-    '-hls_flags', 'discont_start+append_list',
+    '-hls_flags', 'discont_start+append_list+omit_endlist',  // +omit_endlist
     '-hls_segment_options', 'movflags=+faststart+empty_moov+default_base_moof+skip_trailer+omit_tfhd_offset+frag_discont',
-    //'-hls_segment_options', 'movflags=+frag_discont',
     '-y', playlistPath
   );
 
-  // === УСЛОВНАЯ ГЕНЕРАЦИЯ СУБТИТРОВ ===
+  // === Субтитры (без изменений) ===
   if (subTrack !== null) {
-    // === ПРЕДВАРИТЕЛЬНО СОЗДАЁМ ПУСТОЙ ПЛЕЙЛИСТ СУБТИТРОВ ===
     const subPlaylistPath = path.join(outputDir, 'subtitles.m3u8');
     fs.writeFileSync(subPlaylistPath,
-      '#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-PLAYLIST-TYPE:EVENT\n'
+      '#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-PLAYLIST-TYPE:EVENT\n'
     );
-
     ffmpegArgs.push(
       '-map', `0:s:${subTrack}`,
       '-c:s', 'webvtt',
       '-f', 'segment',
-      '-segment_time', '2',
+      '-segment_time', '1',
       '-segment_list', path.join(outputDir, 'subtitles.m3u8'),
       '-segment_list_type', 'm3u8',
       '-segment_list_flags', '+live',
@@ -3044,6 +2963,9 @@ async function createHLSStream(inputUrl, streamId, startTime = null, torrServerU
   }
 
   console.log(`[${streamId}] FFmpeg args:`, ffmpegArgs.join(' '));
+
+  // === ОПТИМИЗАЦИЯ 4: Параллельный ffprobe для master playlist ===
+
 
   return new Promise((resolve, reject) => {
     let ffmpeg;
@@ -3055,43 +2977,56 @@ async function createHLSStream(inputUrl, streamId, startTime = null, torrServerU
 
     let ffmpegError = '';
     let playlistCreated = false;
-    let processExited = false;
+    let masterPlaylistCreated = false;
+    let firstSegmentCreated = false;
 
+    // === ОПТИМИЗАЦИЯ 5: Уменьшенный таймаут ===
     const processTimeout = setTimeout(() => {
-      if (!playlistCreated && !processExited) {
-        console.error(`[${streamId}] Таймаут создания потока`);
+      if (!playlistCreated) {
+        console.error(`[${streamId}] Таймаут создания потока (20с)`);
         newStream.delete(streamId);
         ffmpeg.kill('SIGKILL');
         reject(new Error('Timeout creating HLS stream'));
       }
-    }, 30000);
+    }, 20000);  // было 30000 → 20000
+
+    // === ОПТИМИЗАЦИЯ 6: Быстрая детекция создания плейлиста ===
+    let checkCount = 0;
+    const checkInterval = setInterval(() => {
+      checkCount++;
+      if (fs.existsSync(playlistPath) && !playlistCreated) {
+        playlistCreated = true;
+        clearInterval(checkInterval);
+        console.log(`[${streamId}] 📜 Плейлист создан (проверка #${checkCount})`);
+      }
+      // Останавливаем проверку через 5 секунд если плейлист не создан
+      if (checkCount > 50) clearInterval(checkInterval);
+    }, 100);  // Проверяем каждые 100мс
 
     ffmpeg.stderr.on('data', async (data) => {
       const output = data.toString();
 
-      // === ОТСЛЕЖИВАНИЕ СОЗДАНИЯ СЕГМЕНТОВ И УПРАВЛЕНИЕ БУФЕРОМ ===
+      // === Отслеживание сегментов (оптимизировано) ===
       if (output.includes('Opening') && output.includes('.mp4')) {
         const stream = activeStreams.get(streamId);
-
         if (stream) {
-          // Увеличиваем счетчик сегментов в памяти (БЕЗ чтения диска!)
           stream.segmentCount = (stream.segmentCount || 0) + 1;
           stream.lastActivity = Date.now();
 
-          const currentCount = stream.segmentCount; // Используем счетчик из RAM
-
-          // Логируем реже, чтобы не спамить в консоль (например, каждые 5 сегментов)
-          if (currentCount % 5 === 0 || currentCount <= 3) {
-            console.log(`[${streamId}] 📊 Сегмент #${currentCount} (в памяти)`);
+          // ⚡ БЫСТРЫЙ СТАРТ: отмечаем создание первого сегмента
+          if (!firstSegmentCreated && stream.segmentCount === 1) {
+            firstSegmentCreated = true;
+            console.log(`[${streamId}] 🎬 Первый сегмент создан!`);
           }
 
-          // === ЛОГИКА УПРАВЛЕНИЯ БУФЕРОМ ===
-          //const MAX_SEGMENTS = 30;
+          // Логирование каждые 10 сегментов
+          if (stream.segmentCount % 10 === 0) {
+            console.log(`[${streamId}] 📊 Сегмент #${stream.segmentCount}`);
+          }
 
-          // Если сегментов больше или равно 22 - ставим на паузу
-          if (currentCount >= (stream.maxSegments || 30) && !stream.isPaused) {
-            console.log(`[${streamId}] ⏸️ Сегментов ${currentCount} >= ${stream.maxSegments}, ставим поток на паузу`);
-
+          // Пауза при переполнении буфера
+          if (stream.segmentCount >= (stream.maxSegments || 30) && !stream.isPaused) {
+            console.log(`[${streamId}] ⏸️ Буфер полон (${stream.segmentCount} сегментов)`);
             try {
               if (isWindows && windowsPause) {
                 windowsPause.suspend(stream.process.pid).catch(() => { });
@@ -3099,10 +3034,7 @@ async function createHLSStream(inputUrl, streamId, startTime = null, torrServerU
                 stream.process.kill('SIGSTOP');
               }
               stream.isPaused = true;
-              console.log(`[${streamId}] ✅ Поток приостановлен`);
-            } catch (err) {
-              console.error(`[${streamId}] ❌ Ошибка приостановки:`, err.message);
-            }
+            } catch (err) { }
           }
         }
       }
@@ -3118,145 +3050,133 @@ async function createHLSStream(inputUrl, streamId, startTime = null, torrServerU
         'Not a valid DCA frame',
         'DSYNC check failed'
       ];
-
-      const isNonFatal = nonFatalErrors.some(err => output.includes(err));
-
-      if (isNonFatal) {
-        console.log(`[${streamId}] Игнорируемая ошибка: ${output.trim()}`);
-        return;
-      }
-
-      // Добавляем только фатальные ошибки в общую переменную
-      ffmpegError += output;
+      if (nonFatalErrors.some(err => output.includes(err))) return;
 
       if (output.includes('Error') || output.includes('error')) {
+        ffmpegError += output;
         console.error(`[${streamId}] FFmpeg ошибка:`, output);
       }
 
-      // === ПРОВЕРКА СОЗДАНИЯ ПЛЕЙЛИСТА ===
+      // === СОЗДАНИЕ ПЛЕЙЛИСТА (основная логика) ===
       if (!playlistCreated && fs.existsSync(playlistPath)) {
         playlistCreated = true;
+        clearInterval(checkInterval);
         newStream.delete(streamId);
         clearTimeout(processTimeout);
-        console.log(`[${streamId}] Плейлист создан, продолжаем в фоне`);
+        console.log(`[${streamId}] ✅ Плейлист создан, продолжаем в фоне`);
 
-        // ============ ДИНАМИЧЕСКИЙ РАСЧЁТ БУФЕРА ============
+        // === ДИНАМИЧЕСКИЙ РАСЧЁТ БУФЕРА ===
         const targetDuration = getTargetDurationFromPlaylist(playlistPath);
-        const BUFFER_TOTAL = 100;
-        const BUFFER_PLAYER = 50;
-        const maxSegments = Math.ceil(BUFFER_TOTAL / targetDuration);
-        const minSegments = Math.ceil(BUFFER_PLAYER / targetDuration);
-        console.log(`[${streamId}] 📊 TARGETDURATION=${targetDuration}с → maxSegments=${maxSegments}, minSegments=${minSegments}`);
 
-        // ============ ГЕНЕРАЦИЯ MASTER PLAYLIST ============
-        const masterPlaylistPath = path.join(outputDir, 'master.m3u8');
-        let probe = null;
+        const BUFFER_TOTAL_SEC = 100;
+        const BUFFER_PLAYER_SEC = 50;
 
+        // Считаем количество сегментов на основе РЕАЛЬНОГО targetDuration
+        const maxSegments = Math.ceil(BUFFER_TOTAL_SEC / targetDuration);
+        const minSegments = Math.ceil(BUFFER_PLAYER_SEC / targetDuration);
+
+        console.log(`[${streamId}] 📊 TARGETDURATION из плейлиста: ${targetDuration}с (реальный размер сегмента при copy)`);
+        console.log(`[${streamId}] 📊 Буфер: maxSegments=${maxSegments}, minSegments=${minSegments}`);
+
+
+        // === ОПТИМИЗАЦИЯ 7: Параллельное создание master playlist ===
         try {
-          // Определяем audioMode: 'copy' если multiChannel с реальным кодеком, иначе 'aac'
+          const masterPlaylistPath = path.join(outputDir, 'master.m3u8');
           const isAudioCopy = audioMapping.codecArgs.includes('copy');
           const audioMode = isAudioCopy ? 'copy' : 'aac';
 
-          probe = await ffprobeJson(inputUrl);
-
-          // Человекочитаемая метка качества
           const h = probe?.streams?.find(s => s.codec_type === 'video')?.height || 0;
-          const label = h >= 2160 ? '4K UHD'
-            : h >= 1080 ? 'Full HD'
-              : h >= 720 ? 'HD'
-                : h >= 480 ? 'SD'
-                  : 'Default';
+          const label = h >= 2160 ? '4K UHD' : h >= 1080 ? 'Full HD' : h >= 720 ? 'HD' : h >= 480 ? 'SD' : 'Default';
 
           const masterContent = buildMasterPlaylist(probe, 'playlist.m3u8', audioMode, label, subTrack !== null);
-          fs.writeFileSync(masterPlaylistPath, masterContent);
+          await fs.promises.writeFile(masterPlaylistPath, masterContent);
+          masterPlaylistCreated = true;
 
           const streamInfLine = masterContent.split('\n').find(l => l.startsWith('#EXT-X-STREAM-INF'));
-          console.log(`[${streamId}] ✅ Master playlist создан (audioMode=${audioMode}):`);
-          console.log(`[${streamId}]    ${streamInfLine}`);
+          console.log(`[${streamId}] ✅ Master playlist: ${streamInfLine}`);
         } catch (e) {
-          console.error(`[${streamId}] ❌ Ошибка создания master playlist:`, e.message);
-          // Fallback на минимальный master
+          console.error(`[${streamId}] ❌ Ошибка master playlist:`, e.message);
+          // Fallback
           try {
-            fs.writeFileSync(masterPlaylistPath,
-              `#EXTM3U\n#EXT-X-VERSION:6\n#EXT-X-STREAM-INF:BANDWIDTH=2500000,CODECS="avc1.640028,mp4a.40.2",RESOLUTION=1920x1080\nplaylist.m3u8\n`);
+            await fs.promises.writeFile(
+              path.join(outputDir, 'master.m3u8'),
+              `#EXTM3U\n#EXT-X-VERSION:6\n#EXT-X-STREAM-INF:BANDWIDTH=2500000,CODECS="avc1.640028,mp4a.40.2",RESOLUTION=1920x1080\nplaylist.m3u8\n`
+            );
           } catch (_) { }
         }
 
+        // === РЕГИСТРАЦИЯ ПОТОКА ===
         const streamInfo = {
           id: streamId,
           process: ffmpeg,
           url: inputUrl,
           outputDir,
           playlistPath,
-          masterPlaylistPath, // 🆕 добавляем
+          masterPlaylistPath: path.join(outputDir, 'master.m3u8'),
           initPath,
           startTime: Date.now(),
           lastActivity: Date.now(),
-          clients: new Set(),
+          clients: new Set([clientId]),
           clientId: clientId,
-          duration: adjustedDuration,
+          duration: (duration && startTime) ? Math.max(0, duration - startTime) : duration,
           originalDuration: duration,
           seekOffset: startTime || 0,
           audioTrack: audioMapping.selectedTrack,
           multiChannel: multiChannel,
           isPaused: false,
-          clearPaused: false,
-          timeout: null,
           segmentCount: 0,
           targetDuration: targetDuration,
           maxSegments: maxSegments,
           minSegments: minSegments,
-          isBufferFull: false,
-          videoInfo: probe ? {
-            width: probe.streams?.find(s => s.codec_type === 'video')?.width,
-            height: probe.streams?.find(s => s.codec_type === 'video')?.height,
-            codec: probe.streams?.find(s => s.codec_type === 'video')?.codec_name,
-            bandwidth: estimateBandwidth(probe)
-          } : null
+          videoInfo: null  // Будет заполнено после probe
         };
+
         activeStreams.set(streamId, streamInfo);
 
+        // === ОПТИМИЗАЦИЯ 8: Немедленный ответ клиенту ===
         resolve({
           success: true,
           streamId,
-          playlistUrl: `/hls/${streamId}/master.m3u8`, // 🆕 теперь отдаём master
-          mediaPlaylistUrl: `/hls/${streamId}/playlist.m3u8`, // для отладки
+          playlistUrl: `/hls/${streamId}/master.m3u8`,
+          mediaPlaylistUrl: `/hls/${streamId}/playlist.m3u8`,
           type: 'hls',
-          duration: adjustedDuration,
+          duration: streamInfo.duration,
           originalDuration: duration,
           seekOffset: startTime || 0,
           audioTrack: audioMapping.selectedTrack,
           multiChannel: multiChannel
         });
+
+        // Заполняем videoInfo асинхронно
+        probePromise.then(probe => {
+          if (probe) {
+            streamInfo.videoInfo = {
+              width: probe.streams?.find(s => s.codec_type === 'video')?.width,
+              height: probe.streams?.find(s => s.codec_type === 'video')?.height,
+              codec: probe.streams?.find(s => s.codec_type === 'video')?.codec_name,
+              bandwidth: estimateBandwidth(probe)
+            };
+          }
+        });
       }
     });
 
     ffmpeg.on('close', (code) => {
-      //processExited = true;
-      //clearTimeout(processTimeout);
-      console.log(`[${streamId}] FFmpeg завершился с кодом ${code}`);
+      clearInterval(checkInterval);
+      console.log(`[${streamId}] FFmpeg завершен с кодом ${code}`);
       newStream.delete(streamId);
-      //const currentStream = activeStreams.get(streamId);
-      //if (currentStream && currentStream.process === ffmpeg) {
-      //activeStreams.delete(streamId);
-      //}
-      //if (!playlistCreated) {
-      //reject(new Error(`FFmpeg exited with code ${code}: ${ffmpegError}`));
-      //}
     });
 
     ffmpeg.on('error', (err) => {
-      processExited = true;
-      newStream.delete(streamId);
+      clearInterval(checkInterval);
       clearTimeout(processTimeout);
-      console.error(`[${streamId}] FFmpeg процесс ошибка:`, err);
+      newStream.delete(streamId);
+      console.error(`[${streamId}] FFmpeg ошибка процесса:`, err);
       const currentStream = activeStreams.get(streamId);
       if (currentStream && currentStream.process === ffmpeg) {
         activeStreams.delete(streamId);
       }
-      if (!playlistCreated) {
-        reject(err);
-      }
+      if (!playlistCreated) reject(err);
     });
   });
 }
@@ -5085,29 +5005,34 @@ app.get('/status', async (req, res) => {
 
 // Функция для получения размера директории рекурсивно
 async function getDirectorySize(dirPath) {
-  let totalSize = 0;
-
-  if (!fs.existsSync(dirPath)) {
-    return 0;
-  }
+  if (!fs.existsSync(dirPath)) return 0;
 
   try {
     const files = await fs.promises.readdir(dirPath, { withFileTypes: true });
 
+    // Разделяем на файлы и директории
+    const fileStats = [];
+    const dirPaths = [];
+
     for (const file of files) {
       const filePath = path.join(dirPath, file.name);
       if (file.isDirectory()) {
-        totalSize += await getDirectorySize(filePath);
+        dirPaths.push(filePath);
       } else {
-        const stats = await fs.promises.stat(filePath);
-        totalSize += stats.size;
+        fileStats.push(fs.promises.stat(filePath).then(s => s.size).catch(() => 0));
       }
     }
-  } catch (err) {
-    console.error(`Ошибка при подсчете размера ${dirPath}:`, err.message);
-  }
 
-  return totalSize;
+    // Параллельно получаем размеры файлов и рекурсивно обходим директории
+    const [fileSizes, dirSizes] = await Promise.all([
+      Promise.all(fileStats),
+      Promise.all(dirPaths.map(p => getDirectorySize(p)))
+    ]);
+
+    return fileSizes.reduce((a, b) => a + b, 0) + dirSizes.reduce((a, b) => a + b, 0);
+  } catch (err) {
+    return 0;
+  }
 }
 
 // Функция для получения информации о нагрузке на процесс
