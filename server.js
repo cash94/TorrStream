@@ -1,4 +1,4 @@
-const version = 'TorrStream.1.0.32';
+const version = 'TorrStream.1.0.33';
 const express = require('express');
 const cors = require('cors');
 const { spawn } = require('child_process');
@@ -12,6 +12,88 @@ const zlib = require('zlib');
 const windowsPause = require('./windows-pause.js');
 const AdmZip = require('adm-zip');
 const compression = require('compression');
+const { Worker } = require('worker_threads');
+
+// ============ ПУЛ WORKER THREADS ============
+class WorkerPool {
+  constructor(workerPath, maxWorkers = 4) {
+    this.workerPath = workerPath;
+    this.maxWorkers = maxWorkers;
+    this.workers = [];
+    this.taskQueue = [];
+    this.activeWorkers = new Set();
+  }
+
+  getWorker() {
+    for (const worker of this.workers) {
+      if (!this.activeWorkers.has(worker)) {
+        this.activeWorkers.add(worker);
+        return worker;
+      }
+    }
+    if (this.workers.length < this.maxWorkers) {
+      const worker = new Worker(this.workerPath);
+      this.workers.push(worker);
+      this.activeWorkers.add(worker);
+      worker.on('message', () => {
+        this.activeWorkers.delete(worker);
+        this.processQueue();
+      });
+      worker.on('error', () => {
+        this.activeWorkers.delete(worker);
+        this.processQueue();
+      });
+      return worker;
+    }
+    return null;
+  }
+
+  processQueue() {
+    if (this.taskQueue.length === 0) return;
+    const worker = this.getWorker();
+    if (!worker) return;
+    const { task, resolve, reject } = this.taskQueue.shift();
+    const messageHandler = (result) => {
+      worker.removeListener('message', messageHandler);
+      worker.removeListener('error', errorHandler);
+      if (result.success) {
+        resolve(result);
+      } else {
+        reject(new Error(result.error));
+      }
+    };
+    const errorHandler = (error) => {
+      worker.removeListener('message', messageHandler);
+      worker.removeListener('error', errorHandler);
+      reject(error);
+    };
+    worker.once('message', messageHandler);
+    worker.once('error', errorHandler);
+    worker.postMessage(task);
+  }
+
+  run(task) {
+    return new Promise((resolve, reject) => {
+      this.taskQueue.push({ task, resolve, reject });
+      this.processQueue();
+    });
+  }
+
+  destroy() {
+    for (const worker of this.workers) {
+      worker.terminate();
+    }
+    this.workers = [];
+    this.activeWorkers.clear();
+  }
+}
+
+// Создаем пулы воркеров
+const jsonWorkerPool = new WorkerPool(path.join(__dirname, 'workers/json-processor.js'), 4);
+const gzipWorkerPool = new WorkerPool(path.join(__dirname, 'workers/gzip-processor.js'), 2);
+const ffprobeWorkerPool = new WorkerPool(path.join(__dirname, 'workers/ffprobe-processor.js'), 4);
+
+console.log('✅ Worker pools инициализированы');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -632,26 +714,44 @@ async function downloadAndExtractGzip(url, outputPath) {
   return new Promise((resolve, reject) => {
     console.log(`📥 Загрузка каталога: ${url}`);
     const protocol = url.startsWith('https') ? https : http;
+
     const request = protocol.get(url, (response) => {
       if (response.statusCode !== 200) {
         reject(new Error(`HTTP ${response.statusCode}: ${response.statusMessage}`));
         return;
       }
-      const gunzip = zlib.createGunzip();
-      const fileStream = fs.createWriteStream(outputPath);
-      response.pipe(gunzip).pipe(fileStream);
-      fileStream.on('finish', () => {
+
+      const tempPath = outputPath + '.gz';
+      const fileStream = fs.createWriteStream(tempPath);
+
+      response.pipe(fileStream);
+
+      fileStream.on('finish', async () => {
         fileStream.close();
-        console.log(`✅ Каталог распакован и сохранен: ${outputPath}`);
-        formatJsonFile(outputPath)
-          .then(() => resolve(outputPath))
-          .catch(err => reject(err));
+        console.log(`📦 Файл загружен, распаковка через Worker Thread...`);
+
+        try {
+          await gzipWorkerPool.run({
+            type: 'gunzip',
+            inputPath: tempPath,
+            outputPath: outputPath
+          });
+
+          // Удаляем временный gzip файл
+          try { fs.unlinkSync(tempPath); } catch (e) { }
+
+          console.log(`✅ Каталог распакован и сохранен: ${outputPath}`);
+
+          await formatJsonFile(outputPath);
+          resolve(outputPath);
+        } catch (err) {
+          reject(new Error(`Ошибка распаковки gzip: ${err.message}`));
+        }
       });
-      gunzip.on('error', (err) => {
-        reject(new Error(`Ошибка распаковки gzip: ${err.message}`));
-      });
+
       fileStream.on('error', reject);
     });
+
     request.on('error', reject);
     request.setTimeout(30000, () => {
       request.destroy();
@@ -661,77 +761,80 @@ async function downloadAndExtractGzip(url, outputPath) {
 }
 
 // Функция для форматирования JSON файла
-function formatJsonFile(filePath) {
-  return new Promise((resolve, reject) => {
-    try {
-      console.log(`📝 Форматирование JSON: ${filePath}`);
-      const content = fs.readFileSync(filePath, 'utf8');
-      const data = JSON.parse(content);
-      const cleanedData = cleanJsonKeys(data);
+async function formatJsonFile(filePath) {
+  try {
+    console.log(`📝 Форматирование JSON: ${filePath}`);
+    const content = fs.readFileSync(filePath, 'utf8');
 
-      // Проверяем, добавились ли индексы
-      if (cleanedData.items && Array.isArray(cleanedData.items)) {
-        console.log(`   Добавлено all_index: ${cleanedData.all_index}`);
-        console.log(`   Добавлено num_index для ${cleanedData.items.length} элементов`);
+    const result = await jsonWorkerPool.run({
+      type: 'parseAndClean',
+      content: content
+    });
+
+    if (result.success) {
+      if (result.data.items && Array.isArray(result.data.items)) {
+        console.log(`   Добавлено all_index: ${result.data.all_index}`);
+        console.log(`   Добавлено num_index для ${result.itemCount} элементов`);
       }
-
-      const formatted = JSON.stringify(cleanedData, null, 2);
+      const formatted = JSON.stringify(result.data, null, 2);
       fs.writeFileSync(filePath, formatted, 'utf8');
       console.log(`✅ JSON отформатирован: ${filePath}`);
-      resolve(filePath);
-    } catch (error) {
-      console.error(`❌ Ошибка форматирования JSON: ${error.message}`);
-      reject(error);
+      return filePath;
+    } else {
+      throw new Error(result.error);
     }
-  });
+  } catch (error) {
+    console.error(`❌ Ошибка форматирования JSON: ${error.message}`);
+    throw error;
+  }
 }
 
 // Рекурсивная очистка ключей от пробелов и добавление индексов
-function cleanJsonKeys(obj) {
-  if (Array.isArray(obj)) {
-    return obj.map(item => cleanJsonKeys(item));
-  } else if (obj !== null && typeof obj === 'object') {
-    const cleaned = {};
+// function cleanJsonKeys(obj) {
+//   if (Array.isArray(obj)) {
+//     return obj.map(item => cleanJsonKeys(item));
+//   } else if (obj !== null && typeof obj === 'object') {
+//     const cleaned = {};
 
-    // Проверяем, есть ли у объекта свойство items (для корневого объекта каталога)
-    if (obj.items && Array.isArray(obj.items)) {
-      // Добавляем общее количество элементов
-      cleaned.all_index = obj.items.length;
+//     // Проверяем, есть ли у объекта свойство items (для корневого объекта каталога)
+//     if (obj.items && Array.isArray(obj.items)) {
+//       // Добавляем общее количество элементов
+//       cleaned.all_index = obj.items.length;
 
-      // Обрабатываем каждый элемент в items
-      cleaned.items = obj.items.map((item, index) => {
-        // Создаем новый объект с добавленным num_index
-        const itemWithIndex = {
-          num_index: index,
-          ...item
-        };
+//       // Обрабатываем каждый элемент в items
+//       cleaned.items = obj.items.map((item, index) => {
+//         // Создаем новый объект с добавленным num_index
+//         const itemWithIndex = {
+//           num_index: index,
+//           ...item
+//         };
 
-        // Рекурсивно очищаем ключи внутри элемента
-        return cleanJsonKeys(itemWithIndex);
-      });
+//         // Рекурсивно очищаем ключи внутри элемента
+//         return cleanJsonKeys(itemWithIndex);
+//       });
 
-      // Копируем остальные свойства объекта (если есть)
-      for (const [key, value] of Object.entries(obj)) {
-        if (key !== 'items') {
-          cleaned[key.trim()] = cleanJsonKeys(value);
-        }
-      }
-    } else {
-      // Если нет items, просто очищаем ключи как обычно
-      for (const [key, value] of Object.entries(obj)) {
-        // Если значение - объект или массив, рекурсивно обрабатываем
-        if (value !== null && typeof value === 'object') {
-          cleaned[key.trim()] = cleanJsonKeys(value);
-        } else {
-          cleaned[key.trim()] = value;
-        }
-      }
-    }
+//       // Копируем остальные свойства объекта (если есть)
+//       for (const [key, value] of Object.entries(obj)) {
+//         if (key !== 'items') {
+//           cleaned[key.trim()] = cleanJsonKeys(value);
+//         }
+//       }
+//     } else {
+//       // Если нет items, просто очищаем ключи как обычно
+//       for (const [key, value] of Object.entries(obj)) {
+//         // Если значение - объект или массив, рекурсивно обрабатываем
+//         if (value !== null && typeof value === 'object') {
+//           cleaned[key.trim()] = cleanJsonKeys(value);
+//         } else {
+//           cleaned[key.trim()] = value;
+//         }
+//       }
+//     }
 
-    return cleaned;
-  }
-  return obj;
-}
+//     return cleaned;
+//   }
+//   return obj;
+// }
 
 // Функция для загрузки всех каталогов
 async function updateAllCatalogs() {
@@ -2368,36 +2471,25 @@ async function getVideoDuration(inputUrl, torrServerUrl = null, hash = null, fil
   return null;
 }
 
+// Функция для определения видеокодека
 function detectVideoCodec(inputUrl) {
-  return new Promise((resolve) => {
-    if (fs.existsSync(FFPROBE_PATH)) {
-      const ffprobe = spawn(FFPROBE_PATH, ['-v', 'quiet', '-print_format', 'json', '-show_streams', '-select_streams', 'v:0', inputUrl]);
-      let output = '';
-      ffprobe.stdout.on('data', data => output += data.toString());
-      ffprobe.on('close', (code) => {
-        if (code === 0 && output) {
-          try {
-            const info = JSON.parse(output);
-            const stream = info.streams[0];
-            resolve({ codec: stream.codec_name, tag: stream.codec_tag_string, width: stream.width, height: stream.height, bitrate: stream.bit_rate });
-          } catch { resolve({ codec: 'h264' }); }
-        } else { resolve({ codec: 'h264' }); }
-      });
-    } else {
-      const ffprobe = spawn('ffprobe', ['-v', 'quiet', '-print_format', 'json', '-show_streams', '-select_streams', 'v:0', inputUrl]);
-      let output = '';
-      ffprobe.stdout.on('data', data => output += data.toString());
-      ffprobe.on('close', (code) => {
-        if (code === 0 && output) {
-          try {
-            const info = JSON.parse(output);
-            const stream = info.streams[0];
-            resolve({ codec: stream.codec_name, tag: stream.codec_tag_string, width: stream.width, height: stream.height, bitrate: stream.bit_rate });
-          } catch { resolve({ codec: 'h264' }); }
-        } else { resolve({ codec: 'h264' }); }
-      });
+  return ffprobeWorkerPool.run({
+    type: 'probeStreams',
+    inputUrl: inputUrl,
+    streamType: 'v:0'
+  }).then(result => {
+    if (result.success && result.data && result.data.streams && result.data.streams[0]) {
+      const stream = result.data.streams[0];
+      return {
+        codec: stream.codec_name,
+        tag: stream.codec_tag_string,
+        width: stream.width,
+        height: stream.height,
+        bitrate: stream.bit_rate
+      };
     }
-  });
+    return { codec: 'h264' };
+  }).catch(() => ({ codec: 'h264' }));
 }
 
 // Функция для выбора аудиодорожек на основе запроса клиента
@@ -2505,75 +2597,51 @@ async function getAudioStreamMapping(inputUrl, audioTrack, multiChannel) {
 
 // Функция для получения информации об аудиопотоках
 async function getAudioStreamsInfo(inputUrl) {
-  // === КЭШИРОВАНИЕ  ===
   const cacheKey = inputUrl;
   const cached = audioStreamsCache.get(cacheKey);
   if (cached && Date.now() - cached.timestamp < AUDIO_STREAMS_CACHE_TTL) {
     console.log(`📦 Используем кэш аудиопотоков для: ${inputUrl.substring(0, 50)}...`);
-    return Promise.resolve(cached.data);
+    return cached.data;
   }
 
-  return new Promise((resolve) => {
-    const ffprobeArgs = [
-      '-v', 'quiet',
-      '-print_format', 'json',
-      '-show_streams',
-      '-select_streams', 'a',
-      inputUrl
-    ];
-    const ffprobe = fs.existsSync(FFPROBE_PATH)
-      ? spawn(FFPROBE_PATH, ffprobeArgs)
-      : spawn('ffprobe', ffprobeArgs);
-    let output = '';
-    let errorOutput = '';
-    ffprobe.stdout.on('data', (data) => {
-      output += data.toString();
+  try {
+    // ⚡ FFprobe через Worker Thread (не блокирует Event Loop!)
+    const result = await ffprobeWorkerPool.run({
+      type: 'probeStreams',
+      inputUrl: inputUrl,
+      streamType: 'a'
     });
-    ffprobe.stderr.on('data', (data) => {
-      errorOutput += data.toString();
-    });
-    ffprobe.on('close', (code) => {
-      if (code !== 0 || !output) {
-        console.log('⚠️ Не удалось получить информацию об аудиопотоках');
-        resolve([]);
-        return;
-      }
-      try {
-        const info = JSON.parse(output);
-        const streams = info.streams || [];
-        const audioStreams = streams.map((stream, idx) => ({
-          originalIndex: idx,
-          codec_name: stream.codec_name,
-          channels: stream.channels,
-          channel_layout: stream.channel_layout,
-          sample_rate: stream.sample_rate,
-          bit_rate: stream.bit_rate,
-          language: stream.tags?.language || 'unknown'
-        }));
-        console.log(`📊 Найдено аудиопотоков: ${audioStreams.length}`);
-        audioStreams.forEach(s => {
-          console.log(`   - Дорожка ${s.originalIndex}: ${s.codec_name}, ${s.channels} каналов, язык: ${s.language}`);
-        });
 
-        // === СОХРАНЯЕМ В КЭШ ===
-        audioStreamsCache.set(cacheKey, { data: audioStreams, timestamp: Date.now() });
-        console.log(`💾 Аудиопотоки сохранены в кэш для: ${inputUrl.substring(0, 50)}...`);
+    if (!result.success || !result.data) {
+      console.log('⚠️ Не удалось получить информацию об аудиопотоках');
+      return [];
+    }
 
-        resolve(audioStreams);
-      } catch (e) {
-        console.error('Ошибка парсинга аудиопотоков:', e);
-        resolve([]);
-      }
+    const streams = result.data.streams || [];
+    const audioStreams = streams.map((stream, idx) => ({
+      originalIndex: idx,
+      codec_name: stream.codec_name,
+      channels: stream.channels,
+      channel_layout: stream.channel_layout,
+      sample_rate: stream.sample_rate,
+      bit_rate: stream.bit_rate,
+      language: stream.tags?.language || 'unknown'
+    }));
+
+    console.log(`📊 Найдено аудиопотоков: ${audioStreams.length}`);
+    audioStreams.forEach(s => {
+      console.log(`   - Дорожка ${s.originalIndex}: ${s.codec_name}, ${s.channels} каналов, язык: ${s.language}`);
     });
-    ffprobe.on('error', (err) => {
-      console.error('Ошибка ffprobe:', err);
-      resolve([]);
-    });
-    setTimeout(() => {
-      ffprobe.kill('SIGKILL');
-      resolve([]);
-    }, 10000);
-  });
+
+    // Сохраняем в кэш
+    audioStreamsCache.set(cacheKey, { data: audioStreams, timestamp: Date.now() });
+    console.log(`💾 Аудиопотоки сохранены в кэш для: ${inputUrl.substring(0, 50)}...`);
+
+    return audioStreams;
+  } catch (error) {
+    console.error('Ошибка получения аудиопотоков:', error);
+    return [];
+  }
 }
 
 // Чтение TARGETDURATION из плейлиста для расчета буфера
@@ -2770,25 +2838,80 @@ function ffprobeJson(inputUrl) {
     return Promise.resolve(cached.data);
   }
 
-  return new Promise((resolve) => {
-    const args = ['-v', 'quiet', '-print_format', 'json', '-show_format', '-show_streams', inputUrl];
-    const ffprobe = fs.existsSync(FFPROBE_PATH)
-      ? spawn(FFPROBE_PATH, args)
-      : spawn('ffprobe', args);
+  return ffprobeWorkerPool.run({
+    type: 'probe',
+    inputUrl: inputUrl
+  }).then(result => {
+    if (result.success) {
+      ffprobeCache.set(cacheKey, { data: result.data, timestamp: Date.now() });
+      return result.data;
+    }
+    return null;
+  }).catch(() => null);
+}
 
-    let output = '';
-    ffprobe.stdout.on('data', data => output += data.toString());
-    ffprobe.on('close', (code) => {
-      if (code === 0 && output) {
-        try {
-          const parsed = JSON.parse(output);
-          ffprobeCache.set(cacheKey, { data: parsed, timestamp: Date.now() });
-          resolve(parsed);
-        } catch { resolve(null); }
-      } else resolve(null);
+// Получение информации о файле через Worker Thread
+async function getFileInfoViaWorker(fileUrl) {
+  return new Promise((resolve, reject) => {
+    // Используем существующий ffprobeWorkerPool
+    ffprobeWorkerPool.run({
+      type: 'probe',
+      inputUrl: fileUrl
+    }).then(result => {
+      if (!result || !result.success) {
+        reject(new Error('FFprobe не смог проанализировать файл'));
+        return;
+      }
+
+      try {
+        const info = result.data;
+        const format = info.format || {};
+        const streams = info.streams || [];
+
+        const videoStream = streams.find(s => s.codec_type === 'video');
+        const audioStreams = streams.filter(s => s.codec_type === 'audio').map((stream, index) => ({
+          index: index,
+          codec: stream.codec_name,
+          language: stream.tags?.language || 'unknown',
+          title: stream.tags?.title || `Дорожка ${index + 1}`,
+          channels: stream.channels,
+          sample_rate: stream.sample_rate,
+          bit_rate: stream.bit_rate,
+          default: stream.disposition?.default === 1
+        }));
+
+        const subtitleStreams = streams.filter(s => s.codec_type === 'subtitle').map((stream, index) => ({
+          index: index,
+          codec: stream.codec_name,
+          language: stream.tags?.language || 'unknown',
+          title: stream.tags?.title || `Субтитры ${index + 1}`,
+          default: stream.disposition?.default === 1,
+          forced: stream.disposition?.forced === 1,
+          format: stream.codec_name
+        }));
+
+        const responseData = {
+          success: true,
+          duration: parseFloat(format.duration) || 0,
+          bit_rate: parseInt(format.bit_rate) || 0,
+          size: parseInt(format.size) || 0,
+          video: videoStream ? {
+            codec: videoStream.codec_name,
+            width: videoStream.width,
+            height: videoStream.height,
+            bit_rate: parseInt(videoStream.bit_rate) || 0
+          } : null,
+          audio: audioStreams,
+          subtitles: subtitleStreams
+        };
+
+        resolve(responseData);
+      } catch (e) {
+        reject(new Error('Ошибка обработки данных ffprobe: ' + e.message));
+      }
+    }).catch(err => {
+      reject(err);
     });
-    ffprobe.on('error', () => resolve(null));
-    setTimeout(() => { ffprobe.kill('SIGKILL'); resolve(null); }, 15000);
   });
 }
 
@@ -2853,7 +2976,7 @@ function buildMasterPlaylist(probe, mediaPlaylistName = 'playlist.m3u8', audioMo
 }
 
 
-async function createHLSStream(inputUrl, streamId, startTime = null, torrServerUrl = null, audioTrack = null, isSeek = false, multiChannel = false, duration = null, clientId, subTrack = null) {
+async function createHLSStream(inputUrl, streamId, startTime = null, torrServerUrl = null, audioTrack = null, isSeek = false, multiChannel = false, duration = null, clientId, subTrack = null, masterMeta = null) {
 
   newStream.set(streamId, true);
 
@@ -2872,27 +2995,21 @@ async function createHLSStream(inputUrl, streamId, startTime = null, torrServerU
   const playlistPath = path.join(outputDir, 'playlist.m3u8');
   const initPath = path.join(outputDir, 'init.mp4');
   const segmentPath = path.join(outputDir, 'segment%d.mp4');
-
-  // Управление директорией (как было ранее)
-  const dirSetupPromise = (async () => {
-    if (isSeek) {
-      try {
-        await fs.promises.rm(outputDir, { recursive: true, force: true });
-      } catch (err) { }
-    } else {
-      try {
-        await fs.promises.access(outputDir);
-        await cleanupStreamDir(streamId, outputDir);
-      } catch (err) {
-        // Директория не существует, это нормально
-      }
-    }
-    await fs.promises.mkdir(outputDir, { recursive: true });
-  })();
+  let masterContent = masterMeta;
 
   // Предварительная загрузка аудио-маппинга (параллельно с dirSetup) ===
   const audioMappingPromise = getAudioStreamMapping(inputUrl, audioTrack, multiChannel);
   const probePromise = ffprobeJson(inputUrl).catch(() => null);
+
+  // Управление директорией (как было ранее)
+  const dirSetupPromise = (async () => {
+    if (isSeek) {
+      await fs.promises.rm(outputDir, { recursive: true, force: true }).catch(() => { });
+    } else {
+      await cleanupStreamDir(streamId, outputDir).catch(() => { });
+    }
+    await fs.promises.mkdir(outputDir, { recursive: true });
+  })();
 
   // Ждем все операции параллельно
   const [_, audioMapping, probe] = await Promise.all([
@@ -2915,14 +3032,14 @@ async function createHLSStream(inputUrl, streamId, startTime = null, torrServerU
   }
 
   ffmpegArgs.push(
-    '-analyzeduration', '30000',      // было 100000 (100мс) → 30мс
-    '-probesize', '150000',           // было 500000 → 150KB
-    '-fflags', '+nobuffer+genpts+discardcorrupt+fastseek',  // +fastseek
+    '-analyzeduration', '30000',
+    '-probesize', '150000',
+    '-fflags', '+nobuffer+genpts+discardcorrupt+fastseek',
     '-flags', '+low_delay',
     '-flush_packets', '1',
     '-reconnect', '1',
     '-reconnect_streamed', '1',
-    '-reconnect_delay_max', '3',      // было 5 → 3
+    '-reconnect_delay_max', '3',
     '-i', inputUrl
   );
 
@@ -2939,15 +3056,15 @@ async function createHLSStream(inputUrl, streamId, startTime = null, torrServerU
     '-max_muxing_queue_size', '1024',
     '-f', 'hls',
     '-max_delay', '0',
-    '-hls_time', '1',                 // было 2 → 1 секунда
-    '-hls_init_time', '0.5',          // было 1 → 0.5 секунды
+    '-hls_time', '1',
+    '-hls_init_time', '0.5',
     '-hls_segment_type', 'fmp4',
     '-hls_fmp4_init_filename', 'init.mp4',
     '-start_number', '0',
     '-hls_segment_filename', segmentPath,
     '-hls_playlist_type', 'event',
     '-hls_list_size', '0',
-    '-hls_flags', 'discont_start+append_list+omit_endlist',  // +omit_endlist
+    '-hls_flags', 'discont_start+append_list+omit_endlist',
     '-hls_segment_options', 'movflags=+faststart+empty_moov+default_base_moof+skip_trailer+omit_tfhd_offset+frag_discont',
     '-y', playlistPath
   );
@@ -2955,7 +3072,7 @@ async function createHLSStream(inputUrl, streamId, startTime = null, torrServerU
   // === Субтитры ===
   if (subTrack !== null) {
     const subPlaylistPath = path.join(outputDir, 'subtitles.m3u8');
-    fs.writeFileSync(subPlaylistPath,
+    await fs.promises.writeFile(subPlaylistPath,
       '#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-PLAYLIST-TYPE:EVENT\n'
     );
     ffmpegArgs.push(
@@ -3012,10 +3129,6 @@ async function createHLSStream(inputUrl, streamId, startTime = null, torrServerU
             console.log(`[${streamId}] 📊 Сегмент #${currentCount} (в памяти)`);
           }
 
-          // === ЛОГИКА УПРАВЛЕНИЯ БУФЕРОМ ===
-          //const MAX_SEGMENTS = 30;
-
-          // Если сегментов больше или равно 22 - ставим на паузу
           if (currentCount >= (stream.maxSegments || 30) && !stream.isPaused) {
             console.log(`[${streamId}] ⏸️ Сегментов ${currentCount} >= ${stream.maxSegments}, ставим поток на паузу`);
 
@@ -3091,20 +3204,21 @@ async function createHLSStream(inputUrl, streamId, startTime = null, torrServerU
                 : h >= 480 ? 'SD'
                   : 'Default';
 
-          const masterContent = buildMasterPlaylist(probe, 'playlist.m3u8', audioMode, label, subTrack !== null);
-          fs.writeFileSync(masterPlaylistPath, masterContent);
+          if (!masterContent) {
+            masterContent = buildMasterPlaylist(probe, 'playlist.m3u8', audioMode, label, subTrack !== null);
+          }
 
-          const streamInfLine = masterContent.split('\n').find(l => l.startsWith('#EXT-X-STREAM-INF'));
-          console.log(`[${streamId}] ✅ Master playlist создан (audioMode=${audioMode}):`);
-          console.log(`[${streamId}]    ${streamInfLine}`);
+          await fs.promises.writeFile(masterPlaylistPath, masterContent);
+
         } catch (e) {
           console.error(`[${streamId}] ❌ Ошибка создания master playlist:`, e.message);
           // Fallback на минимальный master
           try {
-            fs.writeFileSync(masterPlaylistPath,
+            await fs.promises.writeFile(masterPlaylistPath,
               `#EXTM3U\n#EXT-X-VERSION:6\n#EXT-X-STREAM-INF:BANDWIDTH=2500000,CODECS="avc1.640028,mp4a.40.2",RESOLUTION=1920x1080\nplaylist.m3u8\n`);
           } catch (_) { }
         }
+
 
         const streamInfo = {
           id: streamId,
@@ -3131,6 +3245,7 @@ async function createHLSStream(inputUrl, streamId, startTime = null, torrServerU
           maxSegments: maxSegments,
           minSegments: minSegments,
           isBufferFull: false,
+          masterMeta: masterContent,
           videoInfo: probe ? {
             width: probe.streams?.find(s => s.codec_type === 'video')?.width,
             height: probe.streams?.find(s => s.codec_type === 'video')?.height,
@@ -3184,6 +3299,35 @@ app.get('/', async (req, res) => {
     res.send(html);
   } catch (error) {
     res.sendFile(path.join(__dirname, 'public', 'index.html'));
+  }
+});
+
+app.get('/catalog-worker.js', async (req, res) => {
+  try {
+    const response = await fetch('https://cash94.github.io/msx/js/catalog-worker.js');
+    if (!response.ok) throw new Error('GitHub: HTTP ' + response.status);
+    const code = await response.text();
+
+    res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    res.send(code);
+  } catch (error) {
+    console.error('Worker proxy error:', error.message);
+    res.status(502).send('// Worker unavailable');
+  }
+});
+
+app.get('/torrents-worker.js', async (req, res) => {
+  try {
+    const response = await fetch('https://cash94.github.io/msx/js/torrents-worker.js');
+    if (!response.ok) throw new Error('HTTP ' + response.status);
+    const code = await response.text();
+    res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    res.send(code);
+  } catch (error) {
+    console.error('Torrents worker proxy error:', error.message);
+    res.status(502).send('// Worker unavailable');
   }
 });
 
@@ -3659,7 +3803,7 @@ app.get('/api/file/info', async (req, res) => {
     return res.status(400).json({ error: 'Требуется hash и fileId' });
   }
 
-  // Вместо: if (fileInfoCache[cacheKey])
+  // Проверяем кэш
   const cachedData = getFileInfoFromCache(hash, fileId);
   if (cachedData) {
     console.log(`📦 Используем кэшированную информацию для ${hash}/${fileId}`);
@@ -3674,89 +3818,18 @@ app.get('/api/file/info', async (req, res) => {
     }
 
     const fileUrl = `${torrServerUrl}/play/${hash}/${fileId}`;
-    console.log(`🔍 Запрос информации о файле через ffprobe: ${fileUrl}`);
+    console.log(`🔍 Запрос информации о файле через Worker: ${fileUrl}`);
 
-    const ffprobe = spawn(FFPROBE_PATH, [
-      '-v', 'quiet',
-      '-print_format', 'json',
-      '-show_format',
-      '-show_streams',
-      fileUrl
-    ]);
+    const responseData = await getFileInfoViaWorker(fileUrl);
 
-    let output = '';
-    let errorOutput = '';
+    // Сохраняем в кэш
+    saveFileInfoToCache(hash, fileId, responseData);
+    console.log(`💾 Сохранена информация в кэш для ${hash}/${fileId}`);
 
-    ffprobe.stdout.on('data', (data) => {
-      output += data.toString();
-    });
-
-    ffprobe.stderr.on('data', (data) => {
-      errorOutput += data.toString();
-    });
-
-    ffprobe.on('close', (code) => {
-      if (code !== 0) {
-        console.error(`ffprobe error (${code}):`, errorOutput);
-        return res.status(500).json({ error: 'Ошибка анализа файла' });
-      }
-
-      try {
-        const info = JSON.parse(output);
-        const format = info.format || {};
-        const streams = info.streams || [];
-
-        const videoStream = streams.find(s => s.codec_type === 'video');
-        const audioStreams = streams.filter(s => s.codec_type === 'audio').map((stream, index) => ({
-          index: index,
-          codec: stream.codec_name,
-          language: stream.tags?.language || 'unknown',
-          title: stream.tags?.title || `Дорожка ${index + 1}`,
-          channels: stream.channels,
-          sample_rate: stream.sample_rate,
-          bit_rate: stream.bit_rate,
-          default: stream.disposition?.default === 1
-        }));
-
-        const subtitleStreams = streams.filter(s => s.codec_type === 'subtitle').map((stream, index) => ({
-          index: index,
-          codec: stream.codec_name,
-          language: stream.tags?.language || 'unknown',
-          title: stream.tags?.title || `Субтитры ${index + 1}`,
-          default: stream.disposition?.default === 1,
-          forced: stream.disposition?.forced === 1,
-          format: stream.codec_name
-        }));
-
-        const responseData = {
-          success: true,
-          duration: parseFloat(format.duration) || 0,
-          bit_rate: parseInt(format.bit_rate) || 0,
-          size: parseInt(format.size) || 0,
-          video: videoStream ? {
-            codec: videoStream.codec_name,
-            width: videoStream.width,
-            height: videoStream.height,
-            bit_rate: parseInt(videoStream.bit_rate) || 0
-          } : null,
-          audio: audioStreams,
-          subtitles: subtitleStreams
-        };
-
-        // Вместо: fileInfoCache[cacheKey] = { ... }
-        saveFileInfoToCache(hash, fileId, responseData);
-        console.log(`💾 Сохранена информация в кэш для ${hash}/${fileId}`);
-
-        res.json(responseData);
-
-      } catch (e) {
-        console.error('Ошибка парсинга ffprobe output:', e);
-        res.status(500).json({ error: 'Ошибка обработки данных' });
-      }
-    });
+    res.json(responseData);
 
   } catch (error) {
-    console.error('Ошибка получения информации о файле:', error);
+    console.error('Ошибка получения информации о файле:', error.message);
     res.status(500).json({ error: error.message });
   }
 });
@@ -3933,7 +4006,7 @@ app.get('/hls/stream', async (req, res) => {
   try {
     const client = getClientFromCache(clientId);
     const torrServerUrl = client?.torrentServer?.url || null;
-    const result = await createHLSStream(decodedUrl, streamId, startTime, torrServerUrl, audioTrack, false, multiChannel, duration, clientId, subTrack);
+    const result = await createHLSStream(decodedUrl, streamId, startTime, torrServerUrl, audioTrack, false, multiChannel, duration, clientId, subTrack, null);
     result.clientId = clientId;
     result.audioTrack = audioTrack;
     result.multiChannel = multiChannel;
@@ -3967,6 +4040,7 @@ app.post('/hls/stream/seek', async (req, res) => {
     const oldOutputDir = oldStream.outputDir;
     const subTrack = sub != -1 ? parseInt(sub) : null;
     const durationTime = parseFloat(duration);
+    const masterMeta = oldStream.masterMeta;
 
     console.log(`[${clientId}] [SEEK] Текущих клиентов: ${clients.size}, аудиодорожка: ${audioTrack}, многоканальный: ${multiChannel}`);
 
@@ -3989,7 +4063,7 @@ app.post('/hls/stream/seek', async (req, res) => {
       const client = getClientFromCache(clientId);
       const torrServerUrl = client?.torrentServer?.url || null;
 
-      const result = await createHLSStream(videoUrl, streamId, seekTime, torrServerUrl, audioTrack, true, multiChannel, durationTime, clientId, subTrack);
+      const result = await createHLSStream(videoUrl, streamId, seekTime, torrServerUrl, audioTrack, true, multiChannel, durationTime, clientId, subTrack, masterMeta);
 
       const newStream = activeStreams.get(streamId);
       if (newStream) {
@@ -5453,9 +5527,32 @@ function stopTorrServer() {
   }
 }
 
-process.on('exit', () => { flushTrafficToDisk(); stopTorrServer(); });
-process.on('SIGINT', () => { flushTrafficToDisk(); stopTorrServer(); process.exit(0); });
-process.on('SIGTERM', () => { flushTrafficToDisk(); stopTorrServer(); process.exit(0); });;
+process.on('exit', () => {
+  flushTrafficToDisk();
+  stopTorrServer();
+  // Очищаем пулы воркеров
+  jsonWorkerPool.destroy();
+  gzipWorkerPool.destroy();
+  ffprobeWorkerPool.destroy();
+});
+
+process.on('SIGINT', () => {
+  flushTrafficToDisk();
+  stopTorrServer();
+  jsonWorkerPool.destroy();
+  gzipWorkerPool.destroy();
+  ffprobeWorkerPool.destroy();
+  process.exit(0);
+});
+
+process.on('SIGTERM', () => {
+  flushTrafficToDisk();
+  stopTorrServer();
+  jsonWorkerPool.destroy();
+  gzipWorkerPool.destroy();
+  ffprobeWorkerPool.destroy();
+  process.exit(0);
+});
 
 async function startServer() {
   console.log(`📁 Каталоги сохраняются в: ${CATALOG_DIR}`);
