@@ -27,7 +27,8 @@
   "pkg": {
     "scripts": [
       "server.js",
-      "windows-pause.js"
+      "windows-pause.js",
+      "workers/**/*.js"
     ],
     "assets": [
       "public/**/*"
