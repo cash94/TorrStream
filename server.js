@@ -4072,7 +4072,7 @@ app.post('/hls/stream/seek', async (req, res) => {
       const client = getClientFromCache(clientId);
       const torrServerUrl = client?.torrentServer?.url || null;
 
-      const result = await createHLSStream(videoUrl, streamId, seekTime, torrServerUrl, audioTrack, true, multiChannel, durationTime, clientId, subTrack, masterMeta, dv);
+      const result = await createHLSStream(videoUrl, streamId, seekTime, torrServerUrl, audioTrack, true, multiChannel, durationTime, clientId, subTrack, masterMeta, dvParam);
 
       const newStream = activeStreams.get(streamId);
       if (newStream) {
