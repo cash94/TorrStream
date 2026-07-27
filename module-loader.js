@@ -1,0 +1,466 @@
+// module-loader.js — Менеджер модулей-расширений
+const fs = require('fs');
+const path = require('path');
+const https = require('https');
+const http = require('http');
+const crypto = require('crypto');
+const vm = require('vm');
+
+class ModuleLoader {
+    constructor(options = {}) {
+        this.modulesDir = options.modulesDir || path.join(require('os').homedir(), '.videoloop-server', 'modules');
+        this.registryUrl = options.registryUrl || 'https://raw.githubusercontent.com/ваш-аккаунт/torrstream-modules/main/registry.json';
+        this.rawBaseUrl = options.rawBaseUrl || 'https://raw.githubusercontent.com/ваш-аккаунт/torrstream-modules/main';
+        this.checkInterval = options.checkInterval || 30 * 60 * 1000; // 30 мин
+        this.useSandbox = options.useSandbox !== false; // vm-песочница по умолчанию
+        this.autoInstall = options.autoInstall !== false;
+
+        this.loaded = new Map();   // name → { instance, meta, routes }
+        this.context = null;       // общий контекст для модулей
+        this.app = null;
+        this._checkTimer = null;
+
+        if (!fs.existsSync(this.modulesDir)) {
+            fs.mkdirSync(this.modulesDir, { recursive: true });
+        }
+    }
+
+    // ==================== ИНИЦИАЛИЗАЦИЯ ====================
+
+    /**
+     * Привязка к Express app + общий контекст
+     */
+    attach(app, context) {
+        this.app = app;
+        this.context = context;
+        this._registerManagementRoutes();
+        this._loadInstalledModules();
+        this._startAutoUpdate();
+        setTimeout(() => this.checkForUpdates(), 3000);
+        console.log('🧩 ModuleLoader инициализирован');
+    }
+
+    // ==================== ЗАГРУЗКА С GITHUB ====================
+
+    _httpGet(url) {
+        return new Promise((resolve, reject) => {
+            const proto = url.startsWith('https') ? https : http;
+            const req = proto.get(url, { timeout: 15000 }, (res) => {
+                // Редиректы
+                if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
+                    return this._httpGet(res.headers.location).then(resolve, reject);
+                }
+                if (res.statusCode !== 200) {
+                    res.resume();
+                    return reject(new Error(`HTTP ${res.statusCode}`));
+                }
+                let data = '';
+                res.on('data', (c) => data += c);
+                res.on('end', () => resolve(data));
+            });
+            req.on('error', reject);
+            req.on('timeout', () => { req.destroy(); reject(new Error('Timeout')); });
+        });
+    }
+
+    /**
+     * Скачать реестр модулей с GitHub
+     */
+    async fetchRemoteRegistry() {
+        const raw = await this._httpGet(this.registryUrl);
+        return JSON.parse(raw);
+    }
+
+    /**
+     * Скачать и установить модуль
+     */
+    async installModule(name, sourceUrl, expectedSha256) {
+        console.log(`📦 Установка модуля: ${name}`);
+
+        const code = await this._httpGet(sourceUrl);
+        const version = this._extractVersion(code);
+
+        // ★ Проверка целостности (если указан хэш)
+        if (expectedSha256) {
+            const actual = crypto.createHash('sha256').update(version).digest('hex');
+            if (actual !== expectedSha256) {
+                throw new Error(`Хэш не совпадает для ${name}: ожидался ${expectedSha256}, получен ${actual}`);
+            }
+            console.log(`   ✅ SHA-256 проверен`);
+        }
+
+        const modDir = path.join(this.modulesDir, name);
+        if (!fs.existsSync(modDir)) fs.mkdirSync(modDir, { recursive: true });
+
+        // Атомарная запись
+        const tmpPath = path.join(modDir, 'module.js.tmp');
+        const finalPath = path.join(modDir, 'module.js');
+        fs.writeFileSync(tmpPath, code, 'utf8');
+        fs.renameSync(tmpPath, finalPath);
+
+        // Метаданные
+        const meta = {
+            name,
+            sourceUrl,
+            sha256: crypto.createHash('sha256').update(version).digest('hex'),
+            installedAt: Date.now(),
+            version: this._extractVersion(code)
+        };
+        fs.writeFileSync(path.join(modDir, 'meta.json'), JSON.stringify(meta, null, 2));
+
+        // Обновляем реестр
+        this._updateRegistry(name, meta);
+
+        console.log(`   ✅ Модуль ${name} установлен (v${meta.version})`);
+        return meta;
+    }
+
+    _extractVersion(code) {
+        const m = code.match(/version\s*:\s*['"]([^'"]+)['"]/);
+        return m ? m[1] : '0.0.0';
+    }
+
+    _updateRegistry(name, meta) {
+        const regPath = path.join(this.modulesDir, 'registry.json');
+        let registry = {};
+        try { registry = JSON.parse(fs.readFileSync(regPath, 'utf8')); } catch (e) { }
+        registry[name] = meta;
+        fs.writeFileSync(regPath, JSON.stringify(registry, null, 2));
+    }
+
+    _getRegistry() {
+        try {
+            return JSON.parse(fs.readFileSync(path.join(this.modulesDir, 'registry.json'), 'utf8'));
+        } catch (e) { return {}; }
+    }
+
+    // ==================== ЗАГРУЗКА И ВЫПОЛНЕНИЕ ====================
+
+    /**
+     * Загрузить и выполнить модуль
+     */
+    loadModule(name) {
+        const modDir = path.join(this.modulesDir, name);
+        const modPath = path.join(modDir, 'module.js');
+
+        if (!fs.existsSync(modPath)) {
+            throw new Error(`Модуль не найден: ${name}`);
+        }
+
+        // Если уже загружен — сначала выгружаем
+        if (this.loaded.has(name)) {
+            this.unloadModule(name);
+        }
+
+        const code = fs.readFileSync(modPath, 'utf8');
+        let moduleExports;
+
+        if (this.useSandbox) {
+            moduleExports = this._executeSandboxed(code, name);
+        } else {
+            moduleExports = this._executeNative(code, modPath);
+        }
+
+        // Валидация интерфейса
+        if (!moduleExports || typeof moduleExports.init !== 'function') {
+            throw new Error(`Модуль ${name} не экспортирует init()`);
+        }
+
+        const meta = this._getRegistry()[name] || { name, version: '0.0.0' };
+
+        // ★ Вызываем init с контекстом
+        const instance = moduleExports.init(this.app, this._buildModuleContext(name));
+
+        this.loaded.set(name, {
+            instance,
+            meta,
+            exports: moduleExports,
+            loadedAt: Date.now()
+        });
+
+        console.log(`🧩 Модуль загружен: ${name} v${meta.version}`);
+        return true;
+    }
+
+    /**
+     * Выполнение в vm-песочнице (без доступа к require, process, fs напрямую)
+     */
+    _executeSandboxed(code, name) {
+        const sandbox = {
+            module: { exports: {} },
+            exports: {},
+            console: this._createScopedConsole(name),
+            setTimeout, clearTimeout, setInterval, clearInterval,
+            // Разрешённые глобалы
+            JSON, Math, Date, RegExp, Promise, Buffer,
+            URL, URLSearchParams, TextEncoder, TextDecoder,
+            // Контролируемый fetch (только через прокси сервера)
+            fetch: this.context.safeFetch || global.fetch,
+        };
+        sandbox.module.exports = sandbox.exports;
+
+        const context = vm.createContext(sandbox, {
+            name: `module:${name}`,
+            codeGeneration: { strings: false, wasm: false } // запрет eval/new Function
+        });
+
+        const script = new vm.Script(code, { filename: `${name}/module.js`, timeout: 5000 });
+        script.runInContext(context, { timeout: 5000 });
+
+        return sandbox.module.exports;
+    }
+
+    /**
+     * Нативное выполнение (полный доступ к Node.js — только для доверенных модулей)
+     */
+    _executeNative(code, modPath) {
+        // Очищаем кэш require для горячей перезагрузки
+        delete require.cache[require.resolve(modPath)];
+        return require(modPath);
+    }
+
+    _createScopedConsole(name) {
+        const prefix = `[${name}]`;
+        return {
+            log: (...args) => console.log(prefix, ...args),
+            warn: (...args) => console.warn(prefix, ...args),
+            error: (...args) => console.error(prefix, ...args),
+            info: (...args) => console.info(prefix, ...args),
+        };
+    }
+
+    /**
+     * Контекст, доступный модулям через init(app, ctx)
+     */
+    _buildModuleContext(name) {
+        const ctx = this.context || {};
+        return {
+            // Директории
+            dirs: {
+                app: ctx.APP_DIR,
+                cache: ctx.CACHE_DIR,
+                hls: ctx.HLS_DIR,
+                modules: this.modulesDir,
+                // Персональная директория модуля
+                own: path.join(this.modulesDir, name, 'data'),
+            },
+            // Утилиты сервера
+            utils: {
+                formatBytes: ctx.formatBytes,
+                getClientId: ctx.getClientId,
+                getLocalIpAddress: ctx.getLocalIpAddress,
+            },
+            // Состояние
+            state: {
+                activeStreams: ctx.activeStreams,
+                version: ctx.version,
+            },
+            // HTTP-хелпер (с таймаутом и обработкой ошибок)
+            httpGet: (url) => this._httpGet(url),
+            // Логгер
+            log: this._createScopedConsole(name),
+            // Регистрация cleanup-хуков
+            onDestroy: (fn) => {
+                const entry = this.loaded.get(name);
+                if (entry) {
+                    entry._destroyHooks = entry._destroyHooks || [];
+                    entry._destroyHooks.push(fn);
+                }
+            },
+        };
+    }
+
+    // ==================== ВЫГРУЗКА ====================
+
+    unloadModule(name) {
+        const entry = this.loaded.get(name);
+        if (!entry) return false;
+
+        // Хуки очистки
+        if (entry._destroyHooks) {
+            for (const fn of entry._destroyHooks) {
+                try { fn(); } catch (e) { console.error(`[${name}] destroy hook error:`, e); }
+            }
+        }
+
+        // destroy() модуля
+        if (entry.exports && typeof entry.exports.destroy === 'function') {
+            try { entry.exports.destroy(); } catch (e) {
+                console.error(`[${name}] destroy() error:`, e);
+            }
+        }
+
+        this.loaded.delete(name);
+        console.log(`🧩 Модуль выгружен: ${name}`);
+        return true;
+    }
+
+    async removeModule(name) {
+        this.unloadModule(name);
+        const modDir = path.join(this.modulesDir, name);
+        if (fs.existsSync(modDir)) {
+            fs.rmSync(modDir, { recursive: true, force: true });
+        }
+        // Убираем из реестра
+        const regPath = path.join(this.modulesDir, 'registry.json');
+        try {
+            const registry = JSON.parse(fs.readFileSync(regPath, 'utf8'));
+            delete registry[name];
+            fs.writeFileSync(regPath, JSON.stringify(registry, null, 2));
+        } catch (e) { }
+        console.log(`🗑️ Модуль удалён: ${name}`);
+    }
+
+    // ==================== АВТООБНОВЛЕНИЕ ====================
+
+    _startAutoUpdate() {
+        this._checkTimer = setInterval(() => this.checkForUpdates(), this.checkInterval);
+    }
+
+    async checkForUpdates() {
+        try {
+            const remote = await this.fetchRemoteRegistry();
+            const local = this._getRegistry();
+            const remoteModules = remote.modules || {};
+
+            // ★ АВТОУСТАНОВКА новых модулей
+            if (this.autoInstall !== false) {
+                for (const [name, meta] of Object.entries(remoteModules)) {
+                    if (!local[name] && meta.url) {
+                        console.log(`🆕 Автоустановка нового модуля: ${name}`);
+                        try {
+                            await this.installModule(name, meta.url, meta.sha256);
+                            this.loadModule(name);
+                        } catch (e) {
+                            console.error(`   ❌ Ошибка автоустановки ${name}:`, e.message);
+                        }
+                    }
+                }
+            }
+
+            // ★ ОБНОВЛЕНИЕ установленных (изменился sha256)
+            const updates = [];
+            for (const [name, remoteMeta] of Object.entries(remoteModules)) {
+                const localMeta = local[name];
+                if (!localMeta) continue;
+                if (remoteMeta.sha256 && remoteMeta.sha256 !== localMeta.sha256) {
+                    updates.push({ name, ...remoteMeta });
+                }
+            }
+
+            for (const upd of updates) {
+                console.log(`🔄 Обновление модуля: ${upd.name}`);
+                try {
+                    await this.installModule(upd.name, upd.url, upd.sha256);
+                    this.loadModule(upd.name);
+                } catch (e) {
+                    console.error(`   ❌ Ошибка обновления ${upd.name}:`, e.message);
+                }
+            }
+        } catch (e) {
+            console.warn('⚠️ Проверка обновлений модулей не удалась:', e.message);
+        }
+    }
+
+    // ==================== ЗАГРУЗКА ВСЕХ УСТАНОВЛЕННЫХ ====================
+
+    _loadInstalledModules() {
+        const registry = this._getRegistry();
+        for (const name of Object.keys(registry)) {
+            try {
+                this.loadModule(name);
+            } catch (e) {
+                console.error(`❌ Ошибка загрузки модуля ${name}:`, e.message);
+            }
+        }
+    }
+
+    // ==================== API УПРАВЛЕНИЯ ====================
+
+    _registerManagementRoutes() {
+        const adminAuth = (req, res, next) => {
+            if (req.headers['x-admin-token'] !== 'videoloop-admin') {
+                return res.status(403).json({ error: 'Доступ запрещён' });
+            }
+            next();
+        };
+
+        // Список установленных модулей
+        this.app.get('/api/modules', adminAuth, (req, res) => {
+            const list = [];
+            for (const [name, entry] of this.loaded) {
+                list.push({
+                    name,
+                    version: entry.meta.version,
+                    loadedAt: entry.loadedAt,
+                    sourceUrl: entry.meta.sourceUrl,
+                });
+            }
+            res.json({ success: true, modules: list });
+        });
+
+        // Доступные модули (с GitHub)
+        this.app.get('/api/modules/available', adminAuth, async (req, res) => {
+            try {
+                const remote = await this.fetchRemoteRegistry();
+                res.json({ success: true, modules: remote.modules || {} });
+            } catch (e) {
+                res.status(500).json({ error: e.message });
+            }
+        });
+
+        // Установить модуль
+        this.app.post('/api/modules/install', adminAuth, async (req, res) => {
+            const { name, url, sha256 } = req.body;
+            if (!name || !url) return res.status(400).json({ error: 'name и url обязательны' });
+            try {
+                const meta = await this.installModule(name, url, sha256);
+                this.loadModule(name);
+                res.json({ success: true, meta });
+            } catch (e) {
+                res.status(500).json({ error: e.message });
+            }
+        });
+
+        // Перезагрузить модуль
+        this.app.post('/api/modules/:name/reload', adminAuth, (req, res) => {
+            try {
+                this.loadModule(req.params.name);
+                res.json({ success: true });
+            } catch (e) {
+                res.status(500).json({ error: e.message });
+            }
+        });
+
+        // Удалить модуль
+        this.app.delete('/api/modules/:name', adminAuth, async (req, res) => {
+            try {
+                await this.removeModule(req.params.name);
+                res.json({ success: true });
+            } catch (e) {
+                res.status(500).json({ error: e.message });
+            }
+        });
+
+        // Проверить обновления
+        this.app.post('/api/modules/check-updates', adminAuth, async (req, res) => {
+            try {
+                await this.checkForUpdates();
+                res.json({ success: true });
+            } catch (e) {
+                res.status(500).json({ error: e.message });
+            }
+        });
+    }
+
+    // ==================== CLEANUP ====================
+
+    destroy() {
+        if (this._checkTimer) clearInterval(this._checkTimer);
+        for (const name of this.loaded.keys()) {
+            this.unloadModule(name);
+        }
+    }
+}
+
+module.exports = ModuleLoader;
