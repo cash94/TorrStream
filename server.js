@@ -1,4 +1,4 @@
-const version = 'TorrStream.1.0.34';
+const version = 'TorrStream.1.0.36';
 const express = require('express');
 const cors = require('cors');
 const { spawn } = require('child_process');
@@ -13,6 +13,7 @@ const windowsPause = require('./windows-pause.js');
 const AdmZip = require('adm-zip');
 const compression = require('compression');
 const { Worker } = require('worker_threads');
+
 
 // ============ ПУЛ WORKER THREADS ============
 class WorkerPool {
@@ -1959,6 +1960,14 @@ app.use((req, res, next) => {
 
 app.use(express.json());
 app.use(compression());
+
+app.use('/api/speedtest', (req, res, next) => {
+  res.setHeader('Content-Encoding', 'identity');
+  // Отключаем compression для этого маршрута
+  req.headers['accept-encoding'] = 'identity';
+  next();
+});
+
 app.use(express.static('public'));
 app.use('/hls', (req, res, next) => {
   // Пропускаем плейлисты - их не считаем
@@ -2917,14 +2926,14 @@ async function getFileInfoViaWorker(fileUrl) {
 
 // ============ ГЛАВНАЯ ФУНКЦИЯ: ПОСТРОЕНИЕ MASTER PLAYLIST ============
 // audioMode: 'copy' = многоканальный (реальный кодек), 'aac' = AAC стерео
-function buildMasterPlaylist(probe, mediaPlaylistName = 'playlist.m3u8', audioMode = 'aac', label = 'Default', hasSubtitles = false, dv = false) {
+function buildMasterPlaylist(probe, mediaPlaylistName = 'stream_main.m3u8', audioMode = 'aac', label = 'Default', hasSubtitles = false, dv = false) {
   const lines = [];
   lines.push('#EXTM3U');
   lines.push('#EXT-X-VERSION:6');
   lines.push('#EXT-X-INDEPENDENT-SEGMENTS');
 
   if (hasSubtitles) {
-    lines.push('#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs",NAME="Subtitles",DEFAULT=YES,AUTOSELECT=YES,LANGUAGE="und",URI="subtitles.m3u8"');
+    lines.push('#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs",NAME="Subtitles",DEFAULT=YES,AUTOSELECT=YES,LANGUAGE="und",URI="stream_main_vtt.m3u8"');
   }
 
   let videoStream = null;
@@ -2952,7 +2961,7 @@ function buildMasterPlaylist(probe, mediaPlaylistName = 'playlist.m3u8', audioMo
   }
 
   const supplementalCodecs = hlsSupplementalCodecs(probe);
-  
+
   let codecs = '';
   if (dv) {
     codecs = [videoCodecStr, supplementalCodecs, audioCodecStr].filter(Boolean).join(',');
@@ -2999,7 +3008,7 @@ async function createHLSStream(inputUrl, streamId, startTime = null, torrServerU
   }
 
   const outputDir = path.join(HLS_DIR, streamId);
-  const playlistPath = path.join(outputDir, 'playlist.m3u8');
+  const playlistPath = path.join(outputDir, 'stream_main.m3u8');
   const initPath = path.join(outputDir, 'init.mp4');
   const segmentPath = path.join(outputDir, 'segment%d.mp4');
   let masterContent = masterMeta;
@@ -3034,6 +3043,8 @@ async function createHLSStream(inputUrl, streamId, startTime = null, torrServerU
 
   // Уменьшенные параметры FFmpeg для быстрого старта ===
   const ffmpegArgs = [];
+
+  // Input seeking (до -i) - для скорости, но может начать с ближайшего ключевого кадра
   if (startTime && startTime > 0) {
     ffmpegArgs.push('-ss', startTime.toFixed(3));
   }
@@ -3050,9 +3061,16 @@ async function createHLSStream(inputUrl, streamId, startTime = null, torrServerU
     '-i', inputUrl
   );
 
+  // Маппинг потоков
   ffmpegArgs.push('-map', '0:v:0');
   ffmpegArgs.push('-map', audioMapping.mapArg);
 
+  // Если есть субтитры, мапим их
+  if (subTrack !== null) {
+    ffmpegArgs.push('-map', `0:s:${subTrack}`);
+  }
+
+  // Основные параметры кодирования
   ffmpegArgs.push(
     '-map_metadata', '-1',
     '-map_chapters', '-1',
@@ -3061,8 +3079,17 @@ async function createHLSStream(inputUrl, streamId, startTime = null, torrServerU
     ...audioMapping.codecArgs,
     '-movflags', '+faststart',
     '-max_muxing_queue_size', '1024',
+    '-max_delay', '0'
+  );
+
+  // Кодирование субтитров в WebVTT
+  if (subTrack !== null) {
+    ffmpegArgs.push('-c:s', 'webvtt');
+  }
+
+  // HLS параметры
+  ffmpegArgs.push(
     '-f', 'hls',
-    '-max_delay', '0',
     '-hls_time', '1',
     '-hls_init_time', '0.5',
     '-hls_segment_type', 'fmp4',
@@ -3073,26 +3100,22 @@ async function createHLSStream(inputUrl, streamId, startTime = null, torrServerU
     '-hls_list_size', '0',
     '-hls_flags', 'discont_start+append_list+omit_endlist',
     '-hls_segment_options', 'movflags=+faststart+empty_moov+default_base_moof+skip_trailer+omit_tfhd_offset+frag_discont',
-    '-y', playlistPath
+    '-master_pl_name', 'master.m3u8',
   );
 
-  // === Субтитры ===
   if (subTrack !== null) {
-    const subPlaylistPath = path.join(outputDir, 'subtitles.m3u8');
-    await fs.promises.writeFile(subPlaylistPath,
-      '#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-PLAYLIST-TYPE:EVENT\n'
-    );
     ffmpegArgs.push(
-      '-map', `0:s:${subTrack}`,
-      '-c:s', 'webvtt',
-      '-f', 'segment',
-      '-segment_time', '1',
-      '-segment_list', path.join(outputDir, 'subtitles.m3u8'),
-      '-segment_list_type', 'm3u8',
-      '-segment_list_flags', '+live',
-      path.join(outputDir, 'sub_%03d.vtt')
+      '-var_stream_map', 'v:0,a:0,s:0,name:main'
+    );
+  } else {
+    ffmpegArgs.push(
+      '-var_stream_map', 'v:0,a:0,name:main'
     );
   }
+
+  ffmpegArgs.push(
+    path.join(outputDir, 'stream_%v.m3u8')
+  );
 
   console.log(`[${streamId}] FFmpeg args:`, ffmpegArgs.join(' '));
 
@@ -3212,7 +3235,7 @@ async function createHLSStream(inputUrl, streamId, startTime = null, torrServerU
                   : 'Default';
 
           if (!masterContent) {
-            masterContent = buildMasterPlaylist(probe, 'playlist.m3u8', audioMode, label, subTrack !== null, dv);
+            masterContent = buildMasterPlaylist(probe, 'stream_main.m3u8', audioMode, label, subTrack !== null, dv);
           }
 
           await fs.promises.writeFile(masterPlaylistPath, masterContent);
@@ -3222,7 +3245,7 @@ async function createHLSStream(inputUrl, streamId, startTime = null, torrServerU
           // Fallback на минимальный master
           try {
             await fs.promises.writeFile(masterPlaylistPath,
-              `#EXTM3U\n#EXT-X-VERSION:6\n#EXT-X-STREAM-INF:BANDWIDTH=2500000,CODECS="avc1.640028,mp4a.40.2",RESOLUTION=1920x1080\nplaylist.m3u8\n`);
+              `#EXTM3U\n#EXT-X-VERSION:6\n#EXT-X-STREAM-INF:BANDWIDTH=2500000,CODECS="avc1.640028,mp4a.40.2",RESOLUTION=1920x1080\nstream_main.m3u8\n`);
           } catch (_) { }
         }
 
@@ -3266,7 +3289,7 @@ async function createHLSStream(inputUrl, streamId, startTime = null, torrServerU
           success: true,
           streamId,
           playlistUrl: `/hls/${streamId}/master.m3u8`,
-          mediaPlaylistUrl: `/hls/${streamId}/playlist.m3u8`, // для отладки
+          mediaPlaylistUrl: `/hls/${streamId}/stream_main.m3u8`, // для отладки
           type: 'hls',
           duration: adjustedDuration,
           originalDuration: duration,
@@ -4985,6 +5008,7 @@ app.get('/api/traffic/client/:clientId', (req, res) => {
   });
 });
 
+
 // ============ ЭНДПОИНТЫ ДЛЯ СУБТИТРОВ ============
 function getSubtitlePrefFromCache(clientId, hash, fileId) {
   const key = `${clientId}_${hash}_${fileId}`;
@@ -5563,6 +5587,16 @@ process.on('SIGTERM', () => {
   process.exit(0);
 });
 
+const ModuleLoader = require('./module-loader.js');
+
+const moduleLoader = new ModuleLoader({
+  modulesDir: path.join(APP_DIR, 'modules'),
+  registryUrl: 'https://cash94.github.io/registry.json',
+  checkInterval: 30 * 60 * 1000,
+  useSandbox: true
+});
+
+
 async function startServer() {
   console.log(`📁 Каталоги сохраняются в: ${CATALOG_DIR}`);
 
@@ -5630,6 +5664,10 @@ async function startServer() {
     //console.log(`📺 Вводить в приложении MSX на TV: http://${localIp}:${PORT}`);
     // Дополнительная информация для пользователя
     //console.log(`💡 Для доступа с других устройств в сети используйте: http://${localIp}:${PORT}`);
+    moduleLoader.attach(app, {
+      APP_DIR, CACHE_DIR, HLS_DIR, version,
+      activeStreams, formatBytes, getClientId, getLocalIpAddress
+    });
     startTorrServerIfExists();
     console.log(`version: ${version}`);
   });
