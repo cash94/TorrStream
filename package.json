@@ -16,19 +16,24 @@
   },
   "dependencies": {
     "adm-zip": "^0.5.17",
-    "compression": "^1.7.4",
+    "compression": "^1.8.1",
     "cors": "^2.8.5",
-    "express": "^4.18.2"
+    "express": "^4.18.2",
+    "zod": "^4.4.3"
   },
   "devDependencies": {
-    "nodemon": "^3.0.1",
-    "@yao-pkg/pkg": "^6.19.0"
+    "@yao-pkg/pkg": "^6.19.0",
+    "nodemon": "^3.0.1"
   },
   "pkg": {
     "scripts": [
       "server.js",
       "windows-pause.js",
-      "workers/**/*.js"
+      "workers/*.js",
+      "lib/*.js",
+      "middleware/*.js",
+      "routes/*.js",
+      "services/*.js"
     ],
     "assets": [
       "public/**/*"
