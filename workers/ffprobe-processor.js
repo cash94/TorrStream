@@ -1,33 +1,38 @@
 // workers/ffprobe-processor.js - Воркер для вызовов ffprobe
-const { parentPort } = require('worker_threads');
+const { parentPort, workerData } = require('worker_threads');
 const { spawn } = require('child_process');
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
 
-// Определяем пути к FFprobe (копируем из server.js)
+// Путь к FFprobe: берём из workerData (передаёт server.js из lib/config.js),
+// иначе вычисляем сами для обратной совместимости.
 const isWindows = process.platform === 'win32';
 const isMac = process.platform === 'darwin';
 
-const FFMPEG_PATHS = {
-    windows: {
-        ffprobe: 'C:\\Vidaa\\ffmpeg\\ffprobe.exe'
-    },
-    mac: {
-        ffprobe: '/opt/Vidaa/ffmpeg/ffprobe'
-    },
-    linux: {
-        ffprobe: '/opt/Vidaa/ffmpeg/ffprobe'
-    }
-};
-
 let FFPROBE_PATH;
-if (isWindows) {
-    FFPROBE_PATH = FFMPEG_PATHS.windows.ffprobe;
-} else if (isMac) {
-    FFPROBE_PATH = FFMPEG_PATHS.mac.ffprobe;
+if (workerData && workerData.ffprobePath) {
+    FFPROBE_PATH = workerData.ffprobePath;
 } else {
-    FFPROBE_PATH = FFMPEG_PATHS.linux.ffprobe;
+    const FFMPEG_PATHS = {
+        windows: {
+            ffprobe: 'C:\\Vidaa\\ffmpeg\\ffprobe.exe'
+        },
+        mac: {
+            ffprobe: '/opt/Vidaa/ffmpeg/ffprobe'
+        },
+        linux: {
+            ffprobe: '/opt/Vidaa/ffmpeg/ffprobe'
+        }
+    };
+
+    if (isWindows) {
+        FFPROBE_PATH = FFMPEG_PATHS.windows.ffprobe;
+    } else if (isMac) {
+        FFPROBE_PATH = FFMPEG_PATHS.mac.ffprobe;
+    } else {
+        FFPROBE_PATH = FFMPEG_PATHS.linux.ffprobe;
+    }
 }
 
 parentPort.on('message', (task) => {
