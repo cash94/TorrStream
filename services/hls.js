@@ -4,6 +4,7 @@ const { spawn } = require('child_process');
 const https = require('https');
 const http = require('http');
 const windowsPause = require('../windows-pause.js');
+const { el } = require('zod/locales');
 
 function createHlsService(ctx) {
     const { activeStreams, newStream, operationQueue, config } = ctx;
@@ -266,14 +267,26 @@ function createHlsService(ctx) {
     }
 
     async function getAudioStreamMapping(inputUrl, audioTrack, multiChannel) {
-        if (!multiChannel) {
-            return {
-                mapArg: audioTrack !== null ? `0:a:${audioTrack}` : '0:a:0',
-                codecArgs: ['-codec:a:0', 'aac', '-ac', '2', '-ab', '256000'],
-                selectedTrack: audioTrack !== null ? audioTrack : 0
-            };
-        }
+
         const audioStreams = await getAudioStreamsInfo(inputUrl);
+        const audioIndex = audioTrack !== null ? audioTrack : 0;
+
+        if (!multiChannel) {
+            if (audioStreams && audioStreams.length >= audioIndex) {
+                return {
+                    mapArg: audioTrack !== null ? `0:a:${audioTrack}` : '0:a:0',
+                    codecArgs: ['-codec:a:0', 'aac', '-ac', '2', '-ab', '256000'],
+                    selectedTrack: audioTrack !== null ? audioTrack : 0
+                };
+            } else {
+                return {
+                    mapArg: '0:a:0',
+                    codecArgs: ['-codec:a:0', 'aac', '-ac', '2', '-ab', '256000'],
+                    selectedTrack: 0
+                };
+            }
+        }
+
         if (!audioStreams || audioStreams.length === 0) {
             return {
                 mapArg: audioTrack !== null ? `0:a:${audioTrack}` : '0:a:0',
