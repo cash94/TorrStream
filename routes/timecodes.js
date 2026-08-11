@@ -1,5 +1,5 @@
 const { Router } = require('express');
-const { timecodeSaveSchema, timecodeGetSchema, validate } = require('../lib/validation');
+const { timecodeSaveSchema, timecodeGetSchema, timecodeBatchSchema, validate } = require('../lib/validation');
 
 function createTimecodeRoutes(ctx) {
     const router = Router();
@@ -42,6 +42,26 @@ function createTimecodeRoutes(ctx) {
         const clientId = req.query.clientId || req.clientId;
         const list = timecodes.getClientTimecodes(clientId);
         res.json({ success: true, count: list.length, timecodes: list });
+    });
+
+    // ============ БАТЧ ТАЙМКОДОВ (один запрос вместо N) ============
+    router.post('/timecode/batch', validate(timecodeBatchSchema, 'body'), (req, res) => {
+        const { hash, fileIds } = req.validated;
+        const clientId = req.validated.clientId || req.clientId;
+
+        const results = {};
+        for (const fileId of fileIds) {
+            const data = timecodes.getTimecode(clientId, hash, fileId);
+            if (data && data.timecode > 0) {
+                results[fileId] = {
+                    timecode: data.timecode,
+                    duration: data.duration,
+                    timestamp: data.timestamp
+                };
+            }
+        }
+
+        res.json({ success: true, timecodes: results });
     });
 
     return router;
