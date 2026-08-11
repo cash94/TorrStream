@@ -1,6 +1,6 @@
 {
-  "name": "TorrStream-server",
-  "version": "1.0.0",
+  "name": "torrstream-server",
+  "version": "1.0.37",
   "description": "Сервер для стриминга видео, HLS конвертации и поддержки YouTube/TorrServer",
   "main": "server.js",
   "bin": "server.js",
@@ -18,26 +18,28 @@
     "adm-zip": "^0.5.17",
     "compression": "^1.8.1",
     "cors": "^2.8.5",
-    "express": "^4.18.2",
+    "express": "^4.21.0",
     "zod": "^4.4.3"
   },
   "devDependencies": {
     "@yao-pkg/pkg": "^6.19.0",
-    "nodemon": "^3.0.1"
+    "nodemon": "^3.1.0"
   },
   "pkg": {
     "scripts": [
       "server.js",
+      "module-loader.js",
       "windows-pause.js",
-      "workers/*.js",
       "lib/*.js",
       "middleware/*.js",
+      "services/*.js",
       "routes/*.js",
-      "services/*.js"
+      "workers/*.js"
     ],
     "assets": [
       "public/**/*"
-    ]
+    ],
+    "outputPath": "dist"
   },
   "keywords": [
     "video",
@@ -45,7 +47,9 @@
     "hls",
     "youtube",
     "torrent",
-    "ffmpeg"
+    "ffmpeg",
+    "tmdb",
+    "msx"
   ],
   "author": "",
   "license": "ISC",
