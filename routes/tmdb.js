@@ -138,6 +138,77 @@ function createTmdbRoutes(ctx) {
         }
     }));
 
+    // GET /api/tmdb/items?ids=603,155,496243&type=movie
+    // Батч-получение элементов по TMDB id (постеры каталога одним запросом)
+    router.get('/tmdb/items', asyncHandler(async (req, res) => {
+        const MAX_IDS = 50;       // синхронизировано с POSTER_BATCH_HTTP_LIMIT в Worker
+        const CONCURRENCY = 8;    // параллельных запросов к tsapi
+
+        const ids = [...new Set(
+            String(req.query.ids || '')
+                .split(',')
+                .map(s => s.trim())
+                .filter(s => /^\d+$/.test(s))
+        )].slice(0, MAX_IDS);
+
+        const type = req.query.type === 'tv' ? 'tv' : 'movie';
+
+        if (!ids.length) {
+            return res.json({ success: true, items: [] });
+        }
+
+        const protocol = req.protocol || (req.headers['x-forwarded-proto'] || 'http').split(',')[0];
+        const endpoint = type === 'tv' ? 'tv' : 'movie';
+
+        // Лёгкая проекция — клиенту для постеров нужны только эти поля
+        function toSlim(item, id) {
+            return {
+                id: Number(id),
+                poster_path: (item && item.poster_path) || null,
+                title: (item && (item.title || item.name)) || null,
+                media_type: type
+            };
+        }
+
+        async function takeOne(id) {
+            // 1. RAM-кэш — тот же, что у /tmdb/item
+            const cached = tmdb.getFromCache(type, id);
+            if (cached) {
+                return toSlim(cached, id);
+            }
+            // 2. Запрос к tsapi
+            try {
+                const url = `${protocol}://tsapi.hnar.online/${endpoint}/${id}?api_key=${tmdb.TMDB_API_KEY}&language=ru-RU`;
+                const response = await fetch(url);
+                if (!response.ok) {
+                    return { id: Number(id), poster_path: null, title: null, media_type: type };
+                }
+                const data = await response.json();
+                const formattedItem = tmdb.formatTmdbItem(data, type, id);
+                tmdb.saveToCache(type, id, formattedItem); // наполняем общий кэш
+                return toSlim(formattedItem, id);
+            } catch (e) {
+                return { id: Number(id), poster_path: null, title: null, media_type: type };
+            }
+        }
+
+        // Пул из CONCURRENCY параллельных «воркеров»
+        const results = new Array(ids.length);
+        let idx = 0;
+        async function loop() {
+            while (idx < ids.length) {
+                const i = idx++;
+                results[i] = await takeOne(ids[i]);
+            }
+        }
+        const loops = [];
+        for (let i = 0; i < Math.min(CONCURRENCY, ids.length); i++) loops.push(loop());
+        await Promise.all(loops);
+
+        console.log(`📦 Батч TMDB (${type}): ${ids.length} id за один запрос`);
+        res.json({ success: true, items: results });
+    }));
+
     // GET /api/tmdb/season
     router.get('/tmdb/season', validate(tmdbSeasonSchema, 'query'), asyncHandler(async (req, res) => {
         const { id, seasonNumber } = req.validated;
