@@ -87,12 +87,18 @@ function createStatusRoutes(ctx) {
                 catalog: { path: CATALOG_DIR, ...stats.catalog },
                 hls: { path: ctx.HLS_DIR, ...stats.hls },
                 cache: { path: config.CACHE_DIR, ...stats.cache },
-                fileInfoCache: { path: config.FILE_INFO_CACHE_DIR, ...stats.fileInfoCache },
-                clients: { path: config.CLIENTS_DIR, ...stats.clients },
-                timecodes: { path: config.TIMECODES_DIR, ...stats.timecodes },
-                audioPrefs: { path: config.AUDIO_PREFS_DIR, ...stats.audioPrefs },
-                history: { path: config.HISTORY_DIR, ...stats.history },
-                sync: { path: config.SYNC_DIR, ...stats.sync },
+                // Шесть разделов ниже переехали в БД. Ключи и fileCount на
+                // месте, чтобы не ломать внешнюю админку, а path и size убраны:
+                // путь у всех шести был бы один и тот же — сам файл БД, —
+                // а размера у строки в таблице не существует. И то и другое
+                // теперь выводится один раз в разделе database.
+                fileInfoCache: stats.fileInfoCache,
+                clients: stats.clients,
+                timecodes: stats.timecodes,
+                audioPrefs: stats.audioPrefs,
+                history: stats.history,
+                sync: stats.sync,
+                database: { path: config.DB_PATH, ...stats.database },
                 total: stats.total
             },
             streams: activeStreamsInfo,
