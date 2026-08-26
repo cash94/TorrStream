@@ -5,9 +5,6 @@ const asyncHandler = require('../lib/async-handler.js');
 function createTmdbRoutes(ctx) {
     const router = Router();
     const tmdb = ctx.services.tmdb;
-    const fs = require('fs');
-    const path = require('path');
-    const { TMDB_DETAIL_CACHE_DIR } = ctx.config;
 
     // GET /api/tmdb/search
     router.get('/tmdb/search', validate(tmdbSearchSchema, 'query'), asyncHandler(async (req, res) => {
@@ -28,10 +25,12 @@ function createTmdbRoutes(ctx) {
     router.get('/tmdb/details', validate(tmdbIdSchema, 'query'), asyncHandler(async (req, res) => {
         const { id, type } = req.validated;
         const protocol = req.protocol || (req.headers['x-forwarded-proto'] || 'http').split(',')[0];
-        const cachedData = tmdb.getFromCacheDetail(type, id);
-        if (cachedData) {
+        // Payload лежит в БД текстом и отдаётся как есть: разбирать его,
+        // чтобы Express тут же сериализовал обратно, незачем.
+        const cachedPayload = tmdb.getDetailPayload(type, id);
+        if (cachedPayload) {
             console.log(`📦 Возвращаем детали из кэша TMDB: ${type}/${id}`);
-            return res.json(cachedData);
+            return res.type('json').send(cachedPayload);
         }
         try {
             const endpoint = type === 'tv' ? 'tv' : 'movie';
@@ -92,14 +91,7 @@ function createTmdbRoutes(ctx) {
             };
             // Сохраняем в кэш
             try {
-                const key = `${type}_${id}`;
-                ctx.tmdbDetailCache.set(key, enrichedData);
-                if (!fs.existsSync(TMDB_DETAIL_CACHE_DIR)) {
-                    fs.mkdirSync(TMDB_DETAIL_CACHE_DIR, { recursive: true });
-                }
-                const cacheFilePath = path.join(TMDB_DETAIL_CACHE_DIR, `${type}_${id}.json`);
-                fs.writeFileSync(cacheFilePath, JSON.stringify(enrichedData, null, 2), 'utf8');
-                console.log(`💾 Сохранено в кэш деталей (RAM + диск): ${cacheFilePath}`);
+                tmdb.saveDetailToCache(type, id, enrichedData);
             } catch (cacheError) {
                 console.error('⚠️ Ошибка при сохранении в кэш:', cacheError.message);
             }
