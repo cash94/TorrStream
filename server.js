@@ -1,4 +1,4 @@
-const version = 'TorrStream.1.0.39';
+const version = 'TorrStream.1.0.40';
 const express = require('express');
 const cors = require('cors');
 const { spawn } = require('child_process');
@@ -13,7 +13,7 @@ const AdmZip = require('adm-zip');
 const compression = require('compression');
 const { Worker } = require('worker_threads');
 const { LRUCache } = require('./lib/lru-cache.js');
-const { createJsonStore, isValidKey } = require('./lib/storage.js');
+const { importLegacyDirectories } = require('./lib/import-json.js');
 const config = require('./lib/config.js');
 const {
   validate,
@@ -181,12 +181,10 @@ if (PSSUSPEND_PATH) {
   console.log(`PsSuspend путь: ${PSSUSPEND_PATH}`);
 }
 
-// Рабочие директории — из lib/config.js
-const {
-  APP_DIR, CACHE_DIR, CATALOG_DIR, FILE_INFO_CACHE_DIR, CLIENTS_DIR,
-  TIMECODES_DIR, AUDIO_PREFS_DIR, HISTORY_DIR, SYNC_DIR,
-  TMDB_CACHE_DIR, TMDB_DETAIL_CACHE_DIR, TRAFFIC_DIR, SUBTITLE_PREFS_DIR
-} = config;
+// Рабочие директории — из lib/config.js.
+// Каталогов с JSON-файлами больше нет: их содержимое переехало в одну БД
+// (config.DB_PATH), а сама она создаётся в lib/db.js.
+const { APP_DIR, CACHE_DIR, CATALOG_DIR } = config;
 
 async function createMacOsRamDisk() {
   const RAMDISK_NAME = 'VidaaRAMDisk';
@@ -274,21 +272,13 @@ if (process.env.HLS_DIR) {
   }
 }
 
-// Создаем основные директории при запуске
+// Создаем основные директории при запуске.
+// CACHE_DIR сам сервер не использует, но отдаёт модулям как dirs.cache
+// (module-loader.js), поэтому остаётся.
 if (!fs.existsSync(APP_DIR)) fs.mkdirSync(APP_DIR, { recursive: true });
 if (!fs.existsSync(CACHE_DIR)) fs.mkdirSync(CACHE_DIR, { recursive: true });
 if (!fs.existsSync(HLS_DIR)) fs.mkdirSync(HLS_DIR, { recursive: true });
 if (!fs.existsSync(CATALOG_DIR)) fs.mkdirSync(CATALOG_DIR, { recursive: true });
-if (!fs.existsSync(FILE_INFO_CACHE_DIR)) fs.mkdirSync(FILE_INFO_CACHE_DIR, { recursive: true });
-if (!fs.existsSync(CLIENTS_DIR)) fs.mkdirSync(CLIENTS_DIR, { recursive: true });
-if (!fs.existsSync(TIMECODES_DIR)) fs.mkdirSync(TIMECODES_DIR, { recursive: true });
-if (!fs.existsSync(AUDIO_PREFS_DIR)) fs.mkdirSync(AUDIO_PREFS_DIR, { recursive: true });
-if (!fs.existsSync(HISTORY_DIR)) fs.mkdirSync(HISTORY_DIR, { recursive: true });
-if (!fs.existsSync(SYNC_DIR)) fs.mkdirSync(SYNC_DIR, { recursive: true });
-if (!fs.existsSync(TMDB_CACHE_DIR)) fs.mkdirSync(TMDB_CACHE_DIR, { recursive: true });
-if (!fs.existsSync(TMDB_DETAIL_CACHE_DIR)) fs.mkdirSync(TMDB_DETAIL_CACHE_DIR, { recursive: true });
-if (!fs.existsSync(TRAFFIC_DIR)) fs.mkdirSync(TRAFFIC_DIR, { recursive: true });
-if (!fs.existsSync(SUBTITLE_PREFS_DIR)) fs.mkdirSync(SUBTITLE_PREFS_DIR, { recursive: true });
 // ---- Контекст и сервисы ----
 const ctx = createContext();
 ctx.HLS_DIR = HLS_DIR;
@@ -321,14 +311,6 @@ const AUDIO_STREAMS_CACHE_TTL = 24 * 60 * 60 * 1000; // 24 часа
 const ffprobeCache = new LRUCache(500, FFPROBE_CACHE_TTL);
 const audioStreamsCache = new LRUCache(500, AUDIO_STREAMS_CACHE_TTL);
 
-// ============ ХРАНИЛИЩА НА ДИСКЕ (lib/storage.js) ============
-const clientStore = createJsonStore(CLIENTS_DIR, { label: 'clients' });
-const timecodeStore = createJsonStore(TIMECODES_DIR, { label: 'timecodes' });
-const fileInfoStore = createJsonStore(FILE_INFO_CACHE_DIR, { label: 'fileInfo' });
-const audioPrefStore = createJsonStore(AUDIO_PREFS_DIR, { label: 'audioPrefs' });
-const subtitlePrefStore = createJsonStore(SUBTITLE_PREFS_DIR, { label: 'subtitlePrefs' });
-const historyStore = createJsonStore(HISTORY_DIR, { label: 'history' });
-
 // ============ ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ (ПЕРЕНЕСЕНЫ В НАЧАЛО) ============
 
 // Вспомогательная функция для форматирования байт
@@ -342,9 +324,9 @@ function formatBytes(bytes) {
 
 console.log(`📁 Директория приложения: ${APP_DIR}`);
 console.log(`📁 HLS директория: ${HLS_DIR}`);
-console.log(`📁 Таймкоды сохраняются в: ${TIMECODES_DIR}`);
-console.log(`📁 Кэш файлов сохраняется в: ${FILE_INFO_CACHE_DIR}`);
-console.log(`📁 Предпочтения аудио сохраняются в: ${AUDIO_PREFS_DIR}`);
+// Таймкоды, кэш файлов и предпочтения аудио печатались тремя отдельными
+// строками, пока у каждого был свой каталог. Теперь адрес у них общий.
+console.log(`🗄️ База данных: ${config.DB_PATH}`);
 
 // Очередь операций для каждого streamId
 const operationQueue = new Map();
@@ -437,33 +419,41 @@ function stopTorrServer() {
   }
 }
 
-process.on('exit', () => {
+/**
+ * Общее завершение для exit/SIGINT/SIGTERM: раньше три обработчика повторяли
+ * один и тот же список, и добавить в него закрытие БД пришлось бы трижды.
+ *
+ * Порядок важен: сначала сбрасываем накопленное в памяти (клиенты и трафик
+ * пишутся отложенно), потом закрываем соединение с БД — иначе несброшенные
+ * байты трафика и последние отметки last_seen потерялись бы.
+ */
+function shutdown() {
   ctx.services.clients.flushDirtyClients();
   ctx.services.traffic.flushTrafficToDisk();
+  ctx.services.sync.stop();
+  ctx.services.status.stop();
+  ctx.services.catalogs.stop();
+  try {
+    ctx.db.close();
+  } catch (e) {
+    console.error('Ошибка закрытия БД:', e.message);
+  }
   stopTorrServer();
   // Очищаем пулы воркеров
   jsonWorkerPool.destroy();
   gzipWorkerPool.destroy();
   ffprobeWorkerPool.destroy();
-});
+}
+
+process.on('exit', shutdown);
 
 process.on('SIGINT', () => {
-  ctx.services.clients.flushDirtyClients();
-  ctx.services.traffic.flushTrafficToDisk();
-  stopTorrServer();
-  jsonWorkerPool.destroy();
-  gzipWorkerPool.destroy();
-  ffprobeWorkerPool.destroy();
+  shutdown();
   process.exit(0);
 });
 
 process.on('SIGTERM', () => {
-  ctx.services.clients.flushDirtyClients();
-  ctx.services.traffic.flushTrafficToDisk();
-  stopTorrServer();
-  jsonWorkerPool.destroy();
-  gzipWorkerPool.destroy();
-  ffprobeWorkerPool.destroy();
+  shutdown();
   process.exit(0);
 });
 
@@ -479,6 +469,16 @@ const moduleLoader = new ModuleLoader({
 app.use(errorHandler);
 
 async function startServer() {
+  // Миграция старых JSON-каталогов в БД. Идемпотентна: после успешного импорта
+  // каталогов уже нет, и шаг просто пропускается. Обязательно до
+  // catalogs.initialize() — тот запускает фоновую загрузку TMDB-архивов,
+  // которые пишут в те же таблицы.
+  try {
+    importLegacyDirectories(ctx.db, config);
+  } catch (e) {
+    console.error('❌ Миграция JSON → SQLite не удалась:', e.message);
+  }
+
   console.log(`📁 Каталоги сохраняются в: ${CATALOG_DIR}`);
 
   // Показываем информацию о загруженных каталогах
