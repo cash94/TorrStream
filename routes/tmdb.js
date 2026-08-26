@@ -1,6 +1,35 @@
 const { Router } = require('express');
-const { tmdbSearchSchema, tmdbIdSchema, tmdbSeasonSchema, validate } = require('../lib/validation');
+const { tmdbSearchSchema, tmdbIdSchema, tmdbSeasonSchema, tmdbCollectionSchema, validate } = require('../lib/validation');
 const asyncHandler = require('../lib/async-handler.js');
+
+// ==================== Подборки главной страницы ====================
+//
+// Клиент (public/js/home.js) не может обращаться к зеркалу TMDB напрямую:
+// tsapi.hnar.online отвечает 302 на api.manhan.one / apitmdb.cubnotrip.top,
+// и на самом редиректе нет заголовков Access-Control-Allow-*, поэтому
+// браузер режет запрос ещё до финального 200. Ходим только с сервера.
+//
+// Путь к TMDB выбирается по ключу из этой карты — в URL не попадает ничего,
+// что пришло от клиента (ключи проверяет tmdbCollectionSchema).
+const TMDB_COLLECTION_PRESETS = {
+    trending_week: { path: 'trending/all/week', mediaType: null },
+    pop_streaming: { path: 'discover/movie', query: 'with_watch_monetization_types=flatrate&watch_region=RU&sort_by=popularity.desc', mediaType: 'movie' },
+    pop_ontv: { path: 'tv/on_the_air', mediaType: 'tv' },
+    pop_rent: { path: 'discover/movie', query: 'with_watch_monetization_types=rent&watch_region=RU&sort_by=popularity.desc', mediaType: 'movie' },
+    pop_theatres: { path: 'movie/now_playing', query: 'region=RU', mediaType: 'movie' },
+    top_movies: { path: 'movie/top_rated', mediaType: 'movie' },
+    top_tv: { path: 'tv/top_rated', mediaType: 'tv' },
+    popular_movies: { path: 'movie/popular', mediaType: 'movie' },
+    popular_tv: { path: 'tv/popular', mediaType: 'tv' }
+};
+
+// Карточек в ряду на главной
+const COLLECTION_ITEMS_LIMIT = 20;
+
+// Тот же горизонт, что и у клиентского кэша в IndexedDB (3 дня): несколько
+// телевизоров в одной сети не должны дёргать зеркало каждый своим запросом.
+const COLLECTION_CACHE_TTL_MS = 3 * 24 * 60 * 60 * 1000;
+const collectionCache = new Map();
 
 function createTmdbRoutes(ctx) {
     const router = Router();
@@ -254,6 +283,59 @@ function createTmdbRoutes(ctx) {
         } catch (error) {
             console.error('❌ Ошибка TMDB прокси (сезоны):', error);
             res.status(500).json({ error: 'Ошибка при запросе к TMDB', details: error.message });
+        }
+    }));
+
+    // GET /api/tmdb/collection?preset=trending_week&page=1
+    // Ряды главной страницы. Отдаём урезанную проекцию: телевизору нужны только
+    // поля для карточки ряда, а полный ответ TMDB весит в десятки раз больше.
+    router.get('/tmdb/collection', validate(tmdbCollectionSchema, 'query'), asyncHandler(async (req, res) => {
+        const { preset, page } = req.validated;
+        const cfg = TMDB_COLLECTION_PRESETS[preset];
+        const pageNum = page ? parseInt(page, 10) || 1 : 1;
+        const cacheKey = `${preset}:${pageNum}`;
+
+        const cached = collectionCache.get(cacheKey);
+        if (cached && Date.now() - cached.ts < COLLECTION_CACHE_TTL_MS) {
+            return res.json({ success: true, preset, cached: true, items: cached.items });
+        }
+
+        const protocol = req.protocol || (req.headers['x-forwarded-proto'] || 'http').split(',')[0];
+        let url = `${protocol}://tsapi.hnar.online/${cfg.path}?api_key=${tmdb.TMDB_API_KEY}&language=ru-RU&page=${pageNum}`;
+        if (cfg.query) url += `&${cfg.query}`;
+
+        try {
+            console.log(`🔍 Прокси запрос к TMDB (подборка ${preset}): ${url}`);
+            const response = await fetch(url);
+            if (!response.ok) throw new Error(`HTTP ${response.status}`);
+            const data = await response.json();
+            const results = Array.isArray(data && data.results) ? data.results : [];
+
+            const items = [];
+            for (const raw of results) {
+                if (!raw || !raw.poster_path) continue;           // без постера карточка пустая
+                if (raw.media_type === 'person') continue;        // trending/all отдаёт и людей
+                const mediaType = cfg.mediaType || raw.media_type || 'movie';
+                items.push({
+                    id: raw.id,
+                    media_type: mediaType,
+                    title: raw.title || raw.name || '',
+                    poster_path: raw.poster_path,
+                    vote_average: typeof raw.vote_average === 'number' ? raw.vote_average : null,
+                    release_date: raw.release_date || raw.first_air_date || null
+                });
+                if (items.length >= COLLECTION_ITEMS_LIMIT) break;
+            }
+
+            collectionCache.set(cacheKey, { ts: Date.now(), items });
+            res.json({ success: true, preset, cached: false, items });
+        } catch (error) {
+            console.error(`❌ Ошибка TMDB прокси (подборка ${preset}):`, error.message);
+            // Просроченный кэш лучше пустого ряда
+            if (cached) {
+                return res.json({ success: true, preset, cached: true, stale: true, items: cached.items });
+            }
+            res.status(502).json({ success: false, error: 'Ошибка при запросе к TMDB', details: error.message });
         }
     }));
 
