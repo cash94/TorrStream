@@ -25,7 +25,7 @@ const CATALOG_DISPLAY_NAMES = {
 
 function createCatalogsService(ctx) {
     const { catalogsCache, config, formatBytes } = ctx;
-    const { CATALOG_DIR, TMDB_CACHE_DIR, TMDB_DETAIL_CACHE_DIR } = config;
+    const { CATALOG_DIR } = config;
     const tmdb = ctx.services.tmdb;
 
     function getDisplayName(name) {
@@ -185,10 +185,6 @@ function createCatalogsService(ctx) {
         for (const name of Object.keys(CATALOG_SOURCES)) {
             loadToRAM(name);
         }
-
-        console.log('🧠 Загружаем существующий TMDB кэш в RAM...');
-        await tmdb.loadBasicToRAM();
-        await tmdb.loadDetailsToRAM();
 
         tmdb.downloadAndExtractCache().catch(e => console.error('❌ Фоновое обновление TMDB кэша не удалось:', e.message));
         tmdb.downloadAndExtractCacheDetails().catch(e => console.error('❌ Фоновое обновление TMDB деталей не удалось:', e.message));

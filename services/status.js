@@ -4,21 +4,23 @@ const path = require('path');
 
 function createStatusService(ctx) {
     const { config, formatBytes, activeStreams } = ctx;
-    const {
-        CATALOG_DIR, CACHE_DIR, HLS_DIR, FILE_INFO_CACHE_DIR, CLIENTS_DIR,
-        TIMECODES_DIR, AUDIO_PREFS_DIR, HISTORY_DIR, SYNC_DIR
-    } = config;
+    const { CATALOG_DIR, CACHE_DIR } = config;
+    // HLS_DIR в config отсутствует: он зависит от RAM-диска, вычисляется в
+    // server.js и присваивается в ctx уже после createContext. Прежний код
+    // забирал его из config и всегда получал undefined, из-за чего раздел hls
+    // в /api/status молча показывал нули. Читаем через ctx на момент вызова.
 
     let storageStatsCache = {
         catalog: { size: 0, sizeFormatted: '0 B', fileCount: 0 },
         hls: { size: 0, sizeFormatted: '0 B', fileCount: 0 },
         cache: { size: 0, sizeFormatted: '0 B', fileCount: 0 },
-        fileInfoCache: { size: 0, sizeFormatted: '0 B', fileCount: 0 },
-        clients: { size: 0, sizeFormatted: '0 B', fileCount: 0 },
-        timecodes: { size: 0, sizeFormatted: '0 B', fileCount: 0 },
-        audioPrefs: { size: 0, sizeFormatted: '0 B', fileCount: 0 },
-        history: { size: 0, sizeFormatted: '0 B', fileCount: 0 },
-        sync: { size: 0, sizeFormatted: '0 B', fileCount: 0 },
+        fileInfoCache: { fileCount: 0 },
+        clients: { fileCount: 0 },
+        timecodes: { fileCount: 0 },
+        audioPrefs: { fileCount: 0 },
+        history: { fileCount: 0 },
+        sync: { fileCount: 0 },
+        database: { size: 0, sizeFormatted: '0 B' },
         total: { size: 0, sizeFormatted: '0 B' }
     };
 
@@ -125,6 +127,25 @@ function createStatusService(ctx) {
         }
     }
 
+    /**
+     * Шесть из девяти прежних разделов статистики были каталогами с JSON-файлами
+     * и переехали в БД. Ключи сохранены, чтобы не ломать внешнюю админку, и
+     * fileCount теперь число строк в таблице (COUNT(*) по первичному ключу,
+     * дёшево). Размера у этих разделов больше нет вовсе: у строки в общей
+     * таблице своего размера не существует, и прежний 0 B был выдуманным
+     * числом. Реальный размер один на всех и лежит в ключе database. Каталоги
+     * catalog, hls и cache считаются по-прежнему обходом файлов — они и
+     * остались файлами.
+     */
+    const DB_SECTIONS = {
+        fileInfoCache: 'file_info',
+        clients: 'clients',
+        timecodes: 'timecodes',
+        audioPrefs: 'media_prefs',
+        history: 'history',
+        sync: 'sync_codes'
+    };
+
     async function updateStorageStatsInBackground() {
         try {
             async function getStats(dirPath) {
@@ -151,27 +172,25 @@ function createStatusService(ctx) {
                 }
             }
 
-            const [catalog, hls, cache, fileInfoCache, clients, timecodes, audioPrefs, history, sync] = await Promise.all([
-                getStats(CATALOG_DIR), getStats(HLS_DIR), getStats(CACHE_DIR),
-                getStats(FILE_INFO_CACHE_DIR), getStats(CLIENTS_DIR), getStats(TIMECODES_DIR),
-                getStats(AUDIO_PREFS_DIR), getStats(HISTORY_DIR), getStats(SYNC_DIR)
+            const [catalog, hls, cache] = await Promise.all([
+                getStats(CATALOG_DIR), getStats(ctx.HLS_DIR), getStats(CACHE_DIR)
             ]);
 
-            const totalSize = catalog.size + hls.size + cache.size + fileInfoCache.size +
-                clients.size + timecodes.size + audioPrefs.size + history.size + sync.size;
-
-            storageStatsCache = {
+            const dbSize = ctx.db.fileSize();
+            const stats = {
                 catalog: { size: catalog.size, sizeFormatted: formatBytes(catalog.size), fileCount: catalog.count },
                 hls: { size: hls.size, sizeFormatted: formatBytes(hls.size), fileCount: hls.count },
-                cache: { size: cache.size, sizeFormatted: formatBytes(cache.size), fileCount: cache.count },
-                fileInfoCache: { size: fileInfoCache.size, sizeFormatted: formatBytes(fileInfoCache.size), fileCount: fileInfoCache.count },
-                clients: { size: clients.size, sizeFormatted: formatBytes(clients.size), fileCount: clients.count },
-                timecodes: { size: timecodes.size, sizeFormatted: formatBytes(timecodes.size), fileCount: timecodes.count },
-                audioPrefs: { size: audioPrefs.size, sizeFormatted: formatBytes(audioPrefs.size), fileCount: audioPrefs.count },
-                history: { size: history.size, sizeFormatted: formatBytes(history.size), fileCount: history.count },
-                sync: { size: sync.size, sizeFormatted: formatBytes(sync.size), fileCount: sync.count },
-                total: { size: totalSize, sizeFormatted: formatBytes(totalSize) }
+                cache: { size: cache.size, sizeFormatted: formatBytes(cache.size), fileCount: cache.count }
             };
+            for (const [key, table] of Object.entries(DB_SECTIONS)) {
+                stats[key] = { fileCount: ctx.db.tableCount(table) };
+            }
+            stats.database = { size: dbSize, sizeFormatted: formatBytes(dbSize) };
+
+            const totalSize = catalog.size + hls.size + cache.size + dbSize;
+            stats.total = { size: totalSize, sizeFormatted: formatBytes(totalSize) };
+
+            storageStatsCache = stats;
         } catch (err) {
             console.error('Ошибка фонового обновления статистики диска:', err);
         }

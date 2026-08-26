@@ -1,14 +1,13 @@
 const crypto = require('crypto');
-const { isValidKey } = require('../lib/storage.js');
+const { isValidKey } = require('../lib/validation.js');
 
 function createClientsService(ctx) {
-    const { clientsRegistry, dirtyClients, stores } = ctx;
-    const { clientStore } = stores;
+    const { clientsRegistry, dirtyClients, repos } = ctx;
 
     function getClientFromCache(clientId) {
         if (!isValidKey(clientId)) return null;
         if (clientsRegistry.has(clientId)) return clientsRegistry.get(clientId);
-        const data = clientStore.get(clientId);
+        const data = repos.clients.get(clientId);
         if (data) clientsRegistry.set(clientId, data);
         return data;
     }
@@ -17,7 +16,7 @@ function createClientsService(ctx) {
         if (!isValidKey(clientId)) return;
         clientsRegistry.set(clientId, clientData);
         dirtyClients.delete(clientId);
-        clientStore.set(clientId, clientData);
+        repos.clients.upsert(clientId, clientData);
     }
 
     function touchClient(clientId, clientData) {
@@ -28,11 +27,11 @@ function createClientsService(ctx) {
 
     function deleteClientFromCache(clientId) {
         clientsRegistry.delete(clientId);
-        clientStore.delete(clientId);
+        repos.clients.delete(clientId);
     }
 
     function getAllClients() {
-        const clients = clientStore.entries();
+        const clients = repos.clients.all();
         for (const [clientId, data] of clientsRegistry) {
             clients[clientId] = data;
         }
@@ -44,10 +43,10 @@ function createClientsService(ctx) {
         let count = 0;
         for (const clientId of dirtyClients) {
             const data = clientsRegistry.get(clientId);
-            if (data && clientStore.set(clientId, data)) count++;
+            if (data && repos.clients.upsert(clientId, data)) count++;
         }
         dirtyClients.clear();
-        if (count > 0) console.log(`💾 Клиенты сброшены на диск: ${count}`);
+        if (count > 0) console.log(`💾 Клиенты сброшены в БД: ${count}`);
     }
 
     function getClientId(req) {
@@ -85,7 +84,9 @@ function createClientsService(ctx) {
         return clientId;
     }
 
-    // Периодический сброс на диск
+    // Периодический сброс в БД. Отложенная запись сохранена намеренно: на
+    // каждый запрос клиента приходится обновление lastSeen, и писать его
+    // сразу — лишняя работа что для файлов, что для БД.
     const flushInterval = setInterval(flushDirtyClients, 60 * 1000);
 
     return {

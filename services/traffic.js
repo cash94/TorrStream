@@ -1,10 +1,18 @@
-const fs = require('fs');
-const path = require('path');
-
+/**
+ * Учёт трафика по клиентам и месяцам.
+ *
+ * Накопление в памяти со сбросом раз в минуту сохранено — трафик прибавляется
+ * на каждый отданный чанк, и писать это в БД сразу незачем. Изменилось другое:
+ * прежний сброс читал файл, прибавлял в JS и перезаписывал, так что два
+ * одновременных сброса теряли инкремент. Теперь прибавление выполняет сам SQL
+ * (ON CONFLICT DO UPDATE SET bytes = bytes + excluded.bytes), и потерять его
+ * нельзя.
+ *
+ * Три функции чтения раньше делали readdir с разбором всех файлов; теперь это
+ * три запроса.
+ */
 function createTrafficService(ctx) {
-    const { dirs } = ctx;
-    const { TRAFFIC_DIR } = dirs;
-    const clients = ctx.services.clients;
+    const { repos } = ctx;
 
     const trafficMemoryCache = new Map();
     let trafficFlushTimer = null;
@@ -26,6 +34,11 @@ function createTrafficService(ctx) {
         }
     }
 
+    function splitCacheKey(key) {
+        const i = key.lastIndexOf('_');
+        return { clientId: key.substring(0, i), month: key.substring(i + 1) };
+    }
+
     async function flushTrafficToDisk() {
         trafficFlushTimer = null;
         if (trafficMemoryCache.size === 0) return;
@@ -33,120 +46,51 @@ function createTrafficService(ctx) {
         const cacheSnapshot = new Map(trafficMemoryCache);
         trafficMemoryCache.clear();
 
-        const grouped = {};
+        const entries = [];
         for (const [key, bytes] of cacheSnapshot.entries()) {
-            const lastUnderscore = key.lastIndexOf('_');
-            const clientId = key.substring(0, lastUnderscore);
-            const monthKey = key.substring(lastUnderscore + 1);
-            if (!grouped[clientId]) grouped[clientId] = {};
-            grouped[clientId][monthKey] = (grouped[clientId][monthKey] || 0) + bytes;
+            const { clientId, month } = splitCacheKey(key);
+            entries.push({ clientId, month, bytes });
         }
 
-        const writePromises = [];
-        for (const [clientId, months] of Object.entries(grouped)) {
-            for (const [monthKey, bytes] of Object.entries(months)) {
-                writePromises.push((async () => {
-                    const fileName = `traffic-${clientId}-${monthKey}.json`;
-                    const filePath = path.join(TRAFFIC_DIR, fileName);
-                    const tempPath = filePath + '.tmp';
-
-                    let diskData = { bytes: 0 };
-                    try {
-                        const content = await fs.promises.readFile(filePath, 'utf8').catch(() => null);
-                        if (content) {
-                            const existing = JSON.parse(content);
-                            diskData.bytes = existing.bytes || 0;
-                        }
-                    } catch (e) { }
-
-                    diskData.bytes += bytes;
-                    diskData.lastUpdated = Date.now();
-                    diskData.clientId = clientId;
-                    diskData.month = monthKey;
-
-                    try {
-                        await fs.promises.writeFile(tempPath, JSON.stringify(diskData, null, 2));
-                        await fs.promises.rename(tempPath, filePath);
-                    } catch (e) {
-                        console.error(`Ошибка сохранения файла трафика ${fileName}:`, e);
-                    }
-                })());
+        try {
+            repos.traffic.increment(entries);
+        } catch (e) {
+            // Возвращаем несохранённое в аккумулятор, чтобы не потерять счёт
+            // до следующего сброса.
+            for (const [key, bytes] of cacheSnapshot.entries()) {
+                trafficMemoryCache.set(key, (trafficMemoryCache.get(key) || 0) + bytes);
             }
+            console.error('Ошибка сохранения трафика:', e.message);
         }
-
-        await Promise.all(writePromises);
     }
 
     async function getMonths() {
-        const files = await fs.promises.readdir(TRAFFIC_DIR);
-        const monthsSet = new Set();
-        for (const file of files) {
-            if (file.startsWith('traffic-') && file.endsWith('.json')) {
-                const match = file.match(/-(\d{4}-\d{2}).json$/);
-                if (match) monthsSet.add(match[1]);
-            }
-        }
+        const monthsSet = new Set(repos.traffic.months());
         for (const key of trafficMemoryCache.keys()) {
-            const lastUnderscore = key.lastIndexOf('_');
-            monthsSet.add(key.substring(lastUnderscore + 1));
+            monthsSet.add(splitCacheKey(key).month);
         }
         return Array.from(monthsSet).sort().reverse();
     }
 
     async function getClientsTraffic(monthKey) {
-        const suffix = `-${monthKey}.json`;
-        let trafficData = {};
-
-        const files = await fs.promises.readdir(TRAFFIC_DIR);
-        const matchingFiles = files.filter(f => f.startsWith('traffic-') && f.endsWith(suffix));
-
-        await Promise.all(matchingFiles.map(async (file) => {
-            const clientId = file.replace('traffic-', '').replace(suffix, '');
-            try {
-                const content = await fs.promises.readFile(path.join(TRAFFIC_DIR, file), 'utf8');
-                const data = JSON.parse(content);
-                trafficData[clientId] = data.bytes || 0;
-            } catch (e) { }
-        }));
-
+        const trafficData = repos.traffic.byMonth(monthKey);
         for (const [key, bytes] of trafficMemoryCache.entries()) {
-            const lastUnderscore = key.lastIndexOf('_');
-            const mKey = key.substring(lastUnderscore + 1);
-            const cId = key.substring(0, lastUnderscore);
-            if (mKey === monthKey) {
-                trafficData[cId] = (trafficData[cId] || 0) + bytes;
+            const { clientId, month } = splitCacheKey(key);
+            if (month === monthKey) {
+                trafficData[clientId] = (trafficData[clientId] || 0) + bytes;
             }
         }
-
         return trafficData;
     }
 
     async function getClientTrafficHistory(clientId) {
-        const prefix = `traffic-${clientId}-`;
-        const suffix = `.json`;
-        let history = {};
-
-        const files = await fs.promises.readdir(TRAFFIC_DIR);
-        const matchingFiles = files.filter(f => f.startsWith(prefix) && f.endsWith(suffix));
-
-        await Promise.all(matchingFiles.map(async (file) => {
-            const monthKey = file.replace(prefix, '').replace(suffix, '');
-            try {
-                const content = await fs.promises.readFile(path.join(TRAFFIC_DIR, file), 'utf8');
-                const data = JSON.parse(content);
-                history[monthKey] = data.bytes || 0;
-            } catch (e) { }
-        }));
-
+        const history = repos.traffic.byClient(clientId);
         for (const [key, bytes] of trafficMemoryCache.entries()) {
-            const lastUnderscore = key.lastIndexOf('_');
-            const mKey = key.substring(lastUnderscore + 1);
-            const cId = key.substring(0, lastUnderscore);
-            if (cId === clientId) {
-                history[mKey] = (history[mKey] || 0) + bytes;
+            const parts = splitCacheKey(key);
+            if (parts.clientId === clientId) {
+                history[parts.month] = (history[parts.month] || 0) + bytes;
             }
         }
-
         return history;
     }
 
@@ -156,8 +100,7 @@ function createTrafficService(ctx) {
         getCurrentMonthKey,
         getMonths,
         getClientsTraffic,
-        getClientTrafficHistory,
-        trafficMemoryCache
+        getClientTrafficHistory
     };
 }
 

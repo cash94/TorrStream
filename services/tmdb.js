@@ -4,14 +4,15 @@ const https = require('https');
 const http = require('http');
 const { exec } = require('child_process');
 const AdmZip = require('adm-zip');
+const { importDirectory } = require('../lib/import-json.js');
 
 const TMDB_API_KEY = '064ea5b59beec7eccb3fe99059d58a50';
 const TMDB_BASIC_URL = 'https://cash94.github.io/msx/cache/tmdbCache.json';
 const TMDB_DETAILS_URL = 'http://vidaa.hnar.online/cachedetails.json';
 
 function createTmdbService(ctx) {
-    const { tmdbCache, tmdbDetailCache, config, formatBytes } = ctx;
-    const { TMDB_CACHE_DIR, TMDB_DETAIL_CACHE_DIR, APP_DIR } = config;
+    const { tmdbCache, tmdbDetailCache, config, repos, db } = ctx;
+    const { APP_DIR } = config;
     const { isWindows } = config;
 
     // ---- Форматирование элемента TMDB (извлечено из роута /api/tmdb/item) ----
@@ -48,43 +49,25 @@ function createTmdbService(ctx) {
         };
     }
 
-    // ---- Чтение из кэша (RAM → диск) ----
+    // ---- Чтение из кэша (RAM → БД) ----
+    //
+    // Прогрева RAM при старте больше нет. Прежде loadBasicToRAM и
+    // loadDetailsToRAM читали и разбирали все 10 029 файлов (120 МБ) в LRU на
+    // 5000 и 1000 записей — то есть большая часть прочитанного вытеснялась
+    // тут же. Теперь промах идёт в БД по первичному ключу, а LRU наполняется
+    // по факту обращений.
+
     function getFromCache(mediaType, id) {
         const key = `${mediaType}_${id}`;
         if (tmdbCache.has(key)) {
             console.log(`📦 Используем кэш из RAM для TMDB: ${mediaType}/${id}`);
             return tmdbCache.get(key);
         }
-        const cachePath = path.join(TMDB_CACHE_DIR, `${key}.json`);
         try {
-            if (fs.existsSync(cachePath)) {
-                const data = JSON.parse(fs.readFileSync(cachePath, 'utf8'));
-                const cacheAge = Date.now() - (data.timestamp || 0);
-                const MAX_CACHE_AGE = 7 * 24 * 60 * 60 * 1000;
-                if (cacheAge < MAX_CACHE_AGE) {
-                    console.log(`📦 Используем кэш с диска для TMDB: ${mediaType}/${id}`);
-                    tmdbCache.set(key, data.data || data);
-                    return data.data || data;
-                }
-            }
-        } catch (e) {
-            console.error(`Ошибка чтения кэша TMDB ${key}:`, e.message);
-        }
-        return null;
-    }
-
-    function getFromCacheDetail(mediaType, id) {
-        const key = `${mediaType}_${id}`;
-        if (tmdbDetailCache.has(key)) {
-            console.log(`📦 Используем детали из RAM для TMDB: ${mediaType}/${id}`);
-            return tmdbDetailCache.get(key);
-        }
-        const cachePath = path.join(TMDB_DETAIL_CACHE_DIR, `${key}.json`);
-        try {
-            if (fs.existsSync(cachePath)) {
-                const data = JSON.parse(fs.readFileSync(cachePath, 'utf8'));
-                console.log(`📦 Используем детали с диска для TMDB: ${mediaType}/${id}`);
-                tmdbDetailCache.set(key, data);
+            const data = repos.tmdbBasic.get(mediaType, id);
+            if (data) {
+                console.log(`📦 Используем кэш из БД для TMDB: ${mediaType}/${id}`);
+                tmdbCache.set(key, data);
                 return data;
             }
         } catch (e) {
@@ -93,74 +76,52 @@ function createTmdbService(ctx) {
         return null;
     }
 
-    // ---- Запись в кэш (RAM + диск) ----
+    /**
+     * Детали отдаются сырым текстом, а не разобранным объектом: единственный
+     * потребитель — routes/tmdb.js — передаёт их прямо в res.type('json').send(),
+     * так что разбор и обратная сериализация не нужны совсем. В LRU тоже
+     * лежит текст.
+     */
+    function getDetailPayload(mediaType, id) {
+        const key = `${mediaType}_${id}`;
+        if (tmdbDetailCache.has(key)) {
+            console.log(`📦 Используем детали из RAM для TMDB: ${mediaType}/${id}`);
+            return tmdbDetailCache.get(key);
+        }
+        try {
+            const payload = repos.tmdbDetails.getRaw(mediaType, id);
+            if (payload !== null) {
+                console.log(`📦 Используем детали из БД для TMDB: ${mediaType}/${id}`);
+                tmdbDetailCache.set(key, payload);
+                return payload;
+            }
+        } catch (e) {
+            console.error(`Ошибка чтения кэша деталей TMDB ${key}:`, e.message);
+        }
+        return null;
+    }
+
+    // ---- Запись в кэш (RAM + БД) ----
     function saveToCache(mediaType, id, data) {
         const key = `${mediaType}_${id}`;
         tmdbCache.set(key, data);
-        const cachePath = path.join(TMDB_CACHE_DIR, `${key}.json`);
-        const tempPath = cachePath + '.tmp';
-        const cacheData = { data, timestamp: Date.now(), mediaType, id };
         try {
-            fs.writeFileSync(tempPath, JSON.stringify(cacheData, null, 2));
-            fs.renameSync(tempPath, cachePath);
-            console.log(`💾 Сохранен кэш TMDB (RAM + диск): ${mediaType}/${id}`);
+            repos.tmdbBasic.set(mediaType, id, data);
+            //console.log(`💾 Сохранен кэш TMDB (RAM + БД): ${mediaType}/${id}`);
         } catch (e) {
             console.error(`Ошибка сохранения кэша TMDB ${key}:`, e.message);
         }
     }
 
-    // ---- Загрузка TMDB кэша в RAM (чанками по 100 файлов) ----
-    async function loadBasicToRAM() {
+    function saveDetailToCache(mediaType, id, data) {
+        const key = `${mediaType}_${id}`;
+        const payload = JSON.stringify(data);
+        tmdbDetailCache.set(key, payload);
         try {
-            if (!fs.existsSync(TMDB_CACHE_DIR)) return;
-            const files = await fs.promises.readdir(TMDB_CACHE_DIR);
-            const jsonFiles = files.filter(f => f.endsWith('.json'));
-            const CHUNK_SIZE = 100;
-            let loaded = 0;
-            for (let i = 0; i < jsonFiles.length; i += CHUNK_SIZE) {
-                const chunk = jsonFiles.slice(i, i + CHUNK_SIZE);
-                await Promise.all(chunk.map(async (file) => {
-                    try {
-                        const filePath = path.join(TMDB_CACHE_DIR, file);
-                        const content = await fs.promises.readFile(filePath, 'utf8');
-                        const data = JSON.parse(content);
-                        const key = file.replace('.json', '');
-                        tmdbCache.set(key, data.data || data);
-                        loaded++;
-                    } catch (e) { }
-                }));
-                await new Promise(resolve => setImmediate(resolve));
-            }
-            console.log(`   ✅ TMDB базовый кэш: загружено ${loaded} записей`);
+            repos.tmdbDetails.set(mediaType, id, payload);
+            console.log(`💾 Сохранено в кэш деталей (RAM + БД): ${mediaType}/${id}`);
         } catch (e) {
-            console.error('   ❌ Ошибка загрузки TMDB базового кэша:', e.message);
-        }
-    }
-
-    async function loadDetailsToRAM() {
-        try {
-            if (!fs.existsSync(TMDB_DETAIL_CACHE_DIR)) return;
-            const files = await fs.promises.readdir(TMDB_DETAIL_CACHE_DIR);
-            const jsonFiles = files.filter(f => f.endsWith('.json'));
-            const CHUNK_SIZE = 100;
-            let loaded = 0;
-            for (let i = 0; i < jsonFiles.length; i += CHUNK_SIZE) {
-                const chunk = jsonFiles.slice(i, i + CHUNK_SIZE);
-                await Promise.all(chunk.map(async (file) => {
-                    try {
-                        const filePath = path.join(TMDB_DETAIL_CACHE_DIR, file);
-                        const content = await fs.promises.readFile(filePath, 'utf8');
-                        const data = JSON.parse(content);
-                        const key = file.replace('.json', '');
-                        tmdbDetailCache.set(key, data);
-                        loaded++;
-                    } catch (e) { }
-                }));
-                await new Promise(resolve => setImmediate(resolve));
-            }
-            console.log(`   ✅ TMDB детальный кэш: загружено ${loaded} записей`);
-        } catch (e) {
-            console.error('   ❌ Ошибка загрузки TMDB детального кэша:', e.message);
+            console.error(`Ошибка сохранения кэша деталей TMDB ${key}:`, e.message);
         }
     }
 
@@ -190,13 +151,19 @@ function createTmdbService(ctx) {
         });
     }
 
-    // ---- Скачивание и распаковка архивов TMDB ----
-    async function downloadAndExtractCache() {
-        const tempZip = path.join(APP_DIR, 'tmdbCache.zip');
-        console.log('📥 Скачивание ZIP-архива TMDB кэша...');
+    /**
+     * Скачивает архив, распаковывает во временный каталог, импортирует в БД и
+     * временный каталог удаляет. Раньше распаковка шла прямо в рабочий
+     * каталог кэша и оставляла там тысячи файлов.
+     */
+    function downloadAndImport(url, tempName, importerName, label) {
+        const tempZip = path.join(APP_DIR, `${tempName}.zip`);
+        const tempDir = path.join(APP_DIR, `${tempName}.unpack`);
+
+        console.log(`📥 Скачивание ZIP-архива ${label}...`);
         return new Promise((resolve, reject) => {
-            const protocol = TMDB_BASIC_URL.startsWith('https') ? https : http;
-            const req = protocol.get(TMDB_BASIC_URL, (res) => {
+            const protocol = url.startsWith('https') ? https : http;
+            const req = protocol.get(url, (res) => {
                 if (res.statusCode !== 200) {
                     reject(new Error(`Ошибка HTTP ${res.statusCode}`));
                     return;
@@ -205,14 +172,26 @@ function createTmdbService(ctx) {
                 res.pipe(fileStream);
                 fileStream.on('finish', async () => {
                     fileStream.close();
-                    console.log('📦 Распаковка ZIP...');
+                    console.log(`📦 Распаковка ZIP ${label}...`);
                     try {
-                        await extractZipAsync(tempZip, TMDB_CACHE_DIR);
+                        fs.rmSync(tempDir, { recursive: true, force: true });
+                        fs.mkdirSync(tempDir, { recursive: true });
+                        await extractZipAsync(tempZip, tempDir);
                         try { fs.unlinkSync(tempZip); } catch (e) { }
-                        console.log(`✅ ZIP распакован в ${TMDB_CACHE_DIR}`);
-                        await loadBasicToRAM();
-                        resolve({ success: true });
+
+                        const result = importDirectory(db, importerName, tempDir);
+                        // При неуспехе каталог остаётся — убираем его сами,
+                        // это временная распаковка, а не рабочие данные.
+                        fs.rmSync(tempDir, { recursive: true, force: true });
+
+                        if (!result.ok) {
+                            reject(new Error(`Импорт ${label} не сошёлся: ${result.applied}/${result.planned} строк, ошибок ${result.failed}`));
+                            return;
+                        }
+                        console.log(`✅ ${label}: в БД записано ${result.applied} записей`);
+                        resolve({ success: true, rows: result.applied });
                     } catch (err) {
+                        fs.rmSync(tempDir, { recursive: true, force: true });
                         reject(new Error(`Ошибка распаковки: ${err.message}`));
                     }
                 });
@@ -223,45 +202,31 @@ function createTmdbService(ctx) {
         });
     }
 
+    async function downloadAndExtractCache() {
+        return downloadAndImport(TMDB_BASIC_URL, 'tmdbCache', 'tmdbCache', 'TMDB кэша');
+    }
+
     async function downloadAndExtractCacheDetails() {
-        const tempZip = path.join(APP_DIR, 'tmdbCacheDetails.zip');
-        console.log('📥 Скачивание ZIP-архива TMDB кэша деталей...');
-        return new Promise((resolve, reject) => {
-            const protocol = TMDB_DETAILS_URL.startsWith('https') ? https : http;
-            const req = protocol.get(TMDB_DETAILS_URL, (res) => {
-                if (res.statusCode !== 200) {
-                    reject(new Error(`Ошибка HTTP ${res.statusCode}`));
-                    return;
-                }
-                const fileStream = fs.createWriteStream(tempZip);
-                res.pipe(fileStream);
-                fileStream.on('finish', async () => {
-                    fileStream.close();
-                    console.log('📦 Распаковка ZIP деталей...');
-                    try {
-                        await extractZipAsync(tempZip, TMDB_DETAIL_CACHE_DIR);
-                        try { fs.unlinkSync(tempZip); } catch (e) { }
-                        console.log(`✅ ZIP деталей распакован в ${TMDB_DETAIL_CACHE_DIR}`);
-                        await loadDetailsToRAM();
-                        resolve({ success: true });
-                    } catch (err) {
-                        reject(new Error(`Ошибка распаковки: ${err.message}`));
-                    }
-                });
-                fileStream.on('error', reject);
-            });
-            req.on('error', reject);
-            req.setTimeout(60000, () => { req.destroy(); reject(new Error('Таймаут загрузки')); });
-        });
+        return downloadAndImport(TMDB_DETAILS_URL, 'tmdbCacheDetails', 'tmdbCacheDetails', 'TMDB кэша деталей');
     }
 
     // ---- Кэширование TMDB данных для каталога ----
     async function cacheCatalogData(catalogName, catalogData) {
         const items = catalogData.items || [];
+        const defaultType = catalogName.includes('tv') ? 'tv' : 'movie';
+
+        // Раньше здесь на каждый элемент каталога шла отдельная проверка
+        // getFromCache, то есть отдельное обращение к диску. Теперь наличие
+        // проверяется по двум множествам, набранным одним запросом на тип.
+        const known = { movie: null, tv: null };
+        const isKnown = (mediaType, id) => {
+            if (known[mediaType] === null) known[mediaType] = repos.tmdbBasic.existingIds(mediaType);
+            return known[mediaType].has(String(id));
+        };
+
         const toCache = items.filter(item => {
             if (!item.id) return false;
-            const mediaType = item.media_type || (catalogName.includes('tv') ? 'tv' : 'movie');
-            return !getFromCache(mediaType, item.id);
+            return !isKnown(item.media_type || defaultType, item.id);
         });
 
         console.log(`🔄 Кэширование ${toCache.length} из ${items.length} элементов для ${catalogName}`);
@@ -272,7 +237,7 @@ function createTmdbService(ctx) {
         for (let i = 0; i < toCache.length; i += BATCH_SIZE) {
             const batch = toCache.slice(i, i + BATCH_SIZE);
             const results = await Promise.allSettled(batch.map(async (item) => {
-                const mediaType = item.media_type || (catalogName.includes('tv') ? 'tv' : 'movie');
+                const mediaType = item.media_type || defaultType;
                 const url = `http://tsapi.hnar.online/${mediaType === 'tv' ? 'tv' : 'movie'}/${item.id}?api_key=${TMDB_API_KEY}&language=ru-RU`;
                 const response = await fetch(url);
                 if (!response.ok) throw new Error(`HTTP ${response.status}`);
@@ -294,10 +259,9 @@ function createTmdbService(ctx) {
         TMDB_API_KEY,
         formatTmdbItem,
         getFromCache,
-        getFromCacheDetail,
+        getDetailPayload,
         saveToCache,
-        loadBasicToRAM,
-        loadDetailsToRAM,
+        saveDetailToCache,
         downloadAndExtractCache,
         downloadAndExtractCacheDetails,
         cacheCatalogData

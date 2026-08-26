@@ -1,27 +1,26 @@
-const fs = require('fs');
-const path = require('path');
-
+/**
+ * История просмотров.
+ *
+ * Прежде это был массив до 100 элементов в одном JSON-файле на клиента:
+ * добавление означало прочитать файл, найти дубль через findIndex, splice,
+ * unshift, обрезать до 100 и записать файл целиком. Теперь каждый элемент —
+ * строка, дубли снимает первичный ключ (client_id, tmdb_id, media_type),
+ * порядок даёт ORDER BY watched_at DESC, а обрезку — один DELETE.
+ *
+ * Контракт наружу сохранён: getClientHistory отдаёт { history, lastUpdated },
+ * элементы содержат те же поля, включая watchedAt.
+ */
 function createHistoryService(ctx) {
-    const { stores, dirs } = ctx;
-    const { historyStore } = stores;
-    const { HISTORY_DIR } = dirs;
+    const { repos } = ctx;
 
     function getClientHistory(clientId) {
-        const data = historyStore.get(clientId);
-        if (data) {
-            if (!data.history) data.history = [];
-            return data;
-        }
-        return { history: [], lastUpdated: Date.now() };
+        return repos.history.get(clientId);
     }
 
     function saveClientHistory(clientId, historyData) {
-        const dataToSave = {
-            history: historyData.history || [],
-            lastUpdated: Date.now()
-        };
-        if (historyStore.set(clientId, dataToSave)) {
-            console.log(`💾 История сохранена для клиента ${clientId}: ${dataToSave.history.length} записей`);
+        const items = historyData.history || [];
+        if (repos.history.replace(clientId, items)) {
+            console.log(`💾 История сохранена для клиента ${clientId}: ${items.length} записей`);
         }
     }
 
@@ -30,35 +29,16 @@ function createHistoryService(ctx) {
             console.error('Невозможно добавить в историю: отсутствует tmdbId или title');
             return false;
         }
-        const historyData = getClientHistory(clientId);
-        let historyList = historyData.history || [];
-
-        const existingIndex = historyList.findIndex(item =>
-            item.tmdbId === String(tmdbId) && item.mediaType === mediaType
-        );
-
-        const newEntry = {
+        repos.history.add(clientId, {
             tmdbId: String(tmdbId), title, mediaType, posterPath,
-            timestamp: Date.now(), watchedAt: new Date().toISOString()
-        };
-
-        if (existingIndex !== -1) historyList.splice(existingIndex, 1);
-        historyList.unshift(newEntry);
-        if (historyList.length > 100) historyList = historyList.slice(0, 100);
-
-        saveClientHistory(clientId, { history: historyList });
+            timestamp: Date.now()
+        });
         console.log(`📝 Добавлено в историю (${clientId}): ${title} (${mediaType})`);
         return true;
     }
 
     function removeFromHistory(clientId, tmdbId, mediaType) {
-        const historyData = getClientHistory(clientId);
-        let historyList = historyData.history || [];
-        const newHistory = historyList.filter(item =>
-            !(item.tmdbId === String(tmdbId) && item.mediaType === mediaType)
-        );
-        if (newHistory.length !== historyList.length) {
-            saveClientHistory(clientId, { history: newHistory });
+        if (repos.history.remove(clientId, tmdbId, mediaType)) {
             console.log(`🗑️ Удалено из истории (${clientId}): tmdbId=${tmdbId}, mediaType=${mediaType}`);
             return true;
         }
@@ -66,35 +46,15 @@ function createHistoryService(ctx) {
     }
 
     function clearClientHistory(clientId) {
-        saveClientHistory(clientId, { history: [] });
+        repos.history.replace(clientId, []);
         console.log(`🧹 История клиента ${clientId} очищена`);
         return true;
     }
 
-    // Асинхронная статистика для админки (fs.promises, параллельное чтение)
+    // Прежде обходила весь каталог истории с параллельным чтением файлов;
+    // теперь три запроса. Async сохранён — вызывающий код её ожидает.
     async function getHistoryStats() {
-        const historyStats = {};
-        const files = await fs.promises.readdir(HISTORY_DIR);
-        const jsonFiles = files.filter(f => f.endsWith('.json'));
-
-        await Promise.all(jsonFiles.map(async (file) => {
-            const clientId = file.replace('.json', '');
-            try {
-                const content = await fs.promises.readFile(path.join(HISTORY_DIR, file), 'utf8');
-                const data = JSON.parse(content);
-                const historyList = data.history || [];
-                historyStats[clientId] = {
-                    totalWatched: historyList.length,
-                    lastUpdated: data.lastUpdated,
-                    recentWatched: historyList.slice(0, 5).map(item => ({
-                        tmdbId: item.tmdbId, title: item.title,
-                        mediaType: item.mediaType, watchedAt: item.watchedAt
-                    }))
-                };
-            } catch (e) { /* игнорируем битые файлы */ }
-        }));
-
-        return historyStats;
+        return repos.history.stats();
     }
 
     return {

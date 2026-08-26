@@ -1,36 +1,37 @@
-const fs = require('fs');
-const path = require('path');
+/**
+ * Коды синхронизации между устройствами.
+ *
+ * Прежде каждый код был файлом, а удаление по истечении срока висело на
+ * setTimeout на пять минут. Таймер умирал вместе с процессом, поэтому
+ * просроченные коды оставались на диске навсегда — в рабочем каталоге
+ * нашлись два таких, от мая и июня. Теперь срок проверяется при обращении,
+ * а зачистку делает периодический DELETE ... WHERE expires_at < ?, который
+ * переживает перезапуск.
+ */
+
+const CODE_TTL = 5 * 60 * 1000;
+const PURGE_INTERVAL = 5 * 60 * 1000;
 
 function createSyncService(ctx) {
-    const { dirs } = ctx;
-    const { SYNC_DIR } = dirs;
+    const { repos } = ctx;
 
     function createCode(code, clientId) {
-        const filePath = path.join(SYNC_DIR, `${code}.json`);
-        if (fs.existsSync(filePath)) return { error: 'exists' };
-
-        const syncData = {
-            code, clientId,
-            createdAt: Date.now(),
-            expiresAt: Date.now() + 5 * 60 * 1000
-        };
+        // Просроченный код с тем же номером не должен считаться занятым:
+        // раньше срок снимал таймер, теперь снимаем его здесь.
+        const existing = repos.syncCodes.get(code);
+        if (existing) {
+            if (existing.expires_at && Date.now() > existing.expires_at) {
+                repos.syncCodes.delete(code);
+            } else {
+                return { error: 'exists' };
+            }
+        }
 
         try {
-            const tmpPath = filePath + '.tmp';
-            fs.writeFileSync(tmpPath, JSON.stringify(syncData, null, 2));
-            fs.renameSync(tmpPath, filePath);
+            if (!repos.syncCodes.create(code, clientId, CODE_TTL)) {
+                return { error: 'exists' };
+            }
             console.log(`🔑 Создан код синхронизации: ${code} для клиента ${clientId}`);
-
-            // Автоудаление через 5 минут
-            setTimeout(() => {
-                try {
-                    if (fs.existsSync(filePath)) {
-                        fs.unlinkSync(filePath);
-                        console.log(`🗑️ Код синхронизации ${code} удален по истечении времени`);
-                    }
-                } catch (e) { /* уже удалён через verify */ }
-            }, 5 * 60 * 1000);
-
             return { success: true };
         } catch (error) {
             console.error('Ошибка создания кода синхронизации:', error);
@@ -39,26 +40,46 @@ function createSyncService(ctx) {
     }
 
     function verifyCode(code) {
-        const filePath = path.join(SYNC_DIR, `${code}.json`);
-        if (!fs.existsSync(filePath)) return { error: 'not_found' };
-
         try {
-            const syncData = JSON.parse(fs.readFileSync(filePath, 'utf8'));
-            if (Date.now() > syncData.expiresAt) {
-                try { fs.unlinkSync(filePath); } catch (e) { }
+            const syncData = repos.syncCodes.get(code);
+            if (!syncData) return { error: 'not_found' };
+
+            if (syncData.expires_at && Date.now() > syncData.expires_at) {
+                repos.syncCodes.delete(code);
                 return { error: 'expired' };
             }
-            console.log(`✅ Код синхронизации ${code} проверен, clientId: ${syncData.clientId}`);
-            try { fs.unlinkSync(filePath); } catch (e) { }
+
+            console.log(`✅ Код синхронизации ${code} проверен, clientId: ${syncData.client_id}`);
+            repos.syncCodes.delete(code);
             console.log(`🗑️ Код синхронизации ${code} удален после использования`);
-            return { success: true, clientId: syncData.clientId };
+            return { success: true, clientId: syncData.client_id };
         } catch (error) {
             console.error('Ошибка проверки кода синхронизации:', error);
             return { error: error.message };
         }
     }
 
-    return { createCode, verifyCode };
+    function purgeExpired() {
+        try {
+            const removed = repos.syncCodes.purgeExpired();
+            if (removed > 0) console.log(`🗑️ Просроченных кодов синхронизации удалено: ${removed}`);
+            return removed;
+        } catch (e) {
+            console.error('Ошибка зачистки кодов синхронизации:', e.message);
+            return 0;
+        }
+    }
+
+    // Зачистка при старте снимает коды, просроченные пока сервер был выключен.
+    purgeExpired();
+    const purgeInterval = setInterval(purgeExpired, PURGE_INTERVAL);
+
+    return {
+        createCode,
+        verifyCode,
+        purgeExpired,
+        stop() { clearInterval(purgeInterval); }
+    };
 }
 
 module.exports = { createSyncService };

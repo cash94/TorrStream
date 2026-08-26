@@ -1,17 +1,12 @@
 function createFileInfoService(ctx) {
-    const { stores } = ctx;
-    const { fileInfoStore } = stores;
+    const { repos } = ctx;
 
     function getFromCache(hash, fileId) {
-        const cached = fileInfoStore.get(`${hash}_${fileId}`);
-        return cached ? cached.data : null;
+        return repos.fileInfo.get(hash, fileId);
     }
 
     function saveToCache(hash, fileId, data) {
-        fileInfoStore.set(`${hash}_${fileId}`, {
-            data: data,
-            timestamp: Date.now()
-        });
+        repos.fileInfo.set(hash, fileId, data);
     }
 
     async function getFileInfoViaWorker(fileUrl) {
