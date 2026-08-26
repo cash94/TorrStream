@@ -7,10 +7,10 @@
   "scripts": {
     "start": "node server.js",
     "dev": "nodemon server.js",
-    "build": "@yao-pkg/pkg . --targets node22-win-x64,node22-linux-x64,node22-linux-arm64,node22-macos-arm64,node22-macos-x64 --output dist/TorrStream-server",
-    "build:windows": "@yao-pkg/pkg . --targets node22-win-x64 --output dist/TorrStream-server-win-x64.exe",
-    "build:linux": "@yao-pkg/pkg . --targets node22-linux-x64,node22-linux-arm64 --output dist/TorrStream-server-linux",
-    "build:macos": "@yao-pkg/pkg . --targets node22-macos-arm64,node22-macos-x64 --output dist/TorrStream-server-macos",
+    "build": "@yao-pkg/pkg . --targets node24-win-x64,node24-linux-x64,node24-linux-arm64,node24-macos-arm64,node24-macos-x64 --output dist/TorrStream-server",
+    "build:windows": "@yao-pkg/pkg . --targets node24-win-x64 --output dist/TorrStream-server-win-x64.exe",
+    "build:linux": "@yao-pkg/pkg . --targets node24-linux-x64,node24-linux-arm64 --output dist/TorrStream-server-linux",
+    "build:macos": "@yao-pkg/pkg . --targets node24-macos-arm64,node24-macos-x64 --output dist/TorrStream-server-macos",
     "clean": "rm -rf dist node_modules package-lock.json",
     "test": "node server.js --test"
   },
@@ -36,9 +36,6 @@
       "routes/*.js",
       "workers/*.js"
     ],
-    "assets": [
-      "public/**/*"
-    ],
     "outputPath": "dist"
   },
   "keywords": [
@@ -54,6 +51,6 @@
   "author": "",
   "license": "ISC",
   "engines": {
-    "node": ">=22.0.0"
+    "node": ">=24.0.0"
   }
 }
