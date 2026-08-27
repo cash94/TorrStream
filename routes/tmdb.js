@@ -288,7 +288,7 @@ function createTmdbRoutes(ctx) {
 
     // GET /api/tmdb/collection?preset=trending_week&page=1
     // Ряды главной страницы. Отдаём урезанную проекцию: телевизору нужны только
-    // поля для карточки ряда, а полный ответ TMDB весит в десятки раз больше.
+    // поля для карточки ряда и баннера, а полный ответ TMDB весит в разы больше.
     router.get('/tmdb/collection', validate(tmdbCollectionSchema, 'query'), asyncHandler(async (req, res) => {
         const { preset, page } = req.validated;
         const cfg = TMDB_COLLECTION_PRESETS[preset];
@@ -322,7 +322,12 @@ function createTmdbRoutes(ctx) {
                     title: raw.title || raw.name || '',
                     poster_path: raw.poster_path,
                     vote_average: typeof raw.vote_average === 'number' ? raw.vote_average : null,
-                    release_date: raw.release_date || raw.first_air_date || null
+                    release_date: raw.release_date || raw.first_air_date || null,
+                    // Поля баннера главной: без них home.js пришлось бы на каждое
+                    // перемещение фокуса дёргать /api/tmdb/details
+                    backdrop_path: raw.backdrop_path || null,
+                    overview: raw.overview || '',
+                    genre_ids: Array.isArray(raw.genre_ids) ? raw.genre_ids.slice(0, 4) : []
                 });
                 if (items.length >= COLLECTION_ITEMS_LIMIT) break;
             }
