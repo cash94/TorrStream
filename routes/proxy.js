@@ -1,21 +1,62 @@
 const { Router } = require('express');
 const asyncHandler = require('../lib/async-handler.js');
 const path = require('path');
+const { resolvePublicDir } = require('../lib/public-dir.js');
+
+/**
+ * Отдать локальный файл из public.
+ *
+ * res.sendFile сообщает об ошибке через колбэк, а не исключением — именно
+ * поэтому прежний try/catch вокруг него не срабатывал никогда: в собранном exe
+ * ошибка уходила в errorHandler, и клиент видел JSON вместо страницы.
+ *
+ * @returns {Promise<boolean>} удалось ли отдать
+ */
+function sendLocalFile(res, filePath) {
+    return new Promise((resolve) => {
+        res.sendFile(filePath, (err) => {
+            if (!err) return resolve(true);
+            if (!res.headersSent) console.warn('⚠️ Нет локального файла', filePath + ':', err.message);
+            resolve(false);
+        });
+    });
+}
+
+/**
+ * Зеркало первым, локальный файл — запасным.
+ *
+ * Порядок именно такой: на зеркале лежит свежая версия фронта, а файл внутри
+ * сборки застывает на день компиляции. Локальный нужен, когда сети нет.
+ */
+async function sendMirrorOrLocal(res, mirrorUrl, filePath, contentType) {
+    try {
+        const response = await fetch(mirrorUrl);
+        if (!response.ok) throw new Error('HTTP ' + response.status);
+        const body = await response.text();
+        if (contentType) res.setHeader('Content-Type', contentType);
+        res.send(body);
+        return;
+    } catch (e) {
+        console.warn('⚠️ Зеркало недоступно (' + mirrorUrl + '):', e.message, '— отдаём локальный файл');
+    }
+    if (res.headersSent) return;
+    const ok = await sendLocalFile(res, filePath);
+    if (!ok && !res.headersSent) res.status(502).send('// unavailable');
+}
 
 function createProxyRoutes(ctx) {
     const router = Router();
     const { version } = ctx;
-    const publicDir = path.join(__dirname, '..', 'public');
+    const publicDir = resolvePublicDir();
 
-    // GET / — главная страница (прокси на GitHub, fallback на локальный файл)
+    // GET / — главная страница: зеркало, иначе локальный файл
     router.get('/', asyncHandler(async (req, res) => {
-        try {
-            res.sendFile(path.join(publicDir, 'index.html'));
-        } catch (error) {
-            const response = await fetch('https://cash94.github.io/msx/index.html');
-            const html = await response.text();
-            res.send(html);
-        }
+        await sendMirrorOrLocal(
+            res,
+            'https://cash94.github.io/msx/index.html',
+            path.join(publicDir, 'index.html'),
+            'text/html; charset=utf-8'
+        );
     }));
 
     // GET /catalog-worker.js
@@ -25,7 +66,12 @@ function createProxyRoutes(ctx) {
         // public/js/catalog-worker.js не было видно даже при локальной отладке.
         if (req.query.local === '1') {
             res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
-            return res.sendFile(path.join(publicDir, 'js', 'catalog-worker.js'));
+            return sendLocalFile(res, path.join(publicDir, 'js', 'catalog-worker.js'))
+                .then(function (ok) {
+                    // Флаг просит именно локальный файл — подсовывать вместо него
+                    // зеркало значит отлаживать не тот код
+                    if (!ok && !res.headersSent) res.status(404).send('// нет public/js/catalog-worker.js');
+                });
         }
         try {
             const response = await fetch('https://cash94.github.io/msx/js/catalog-worker.js');
@@ -36,7 +82,10 @@ function createProxyRoutes(ctx) {
             res.send(code);
         } catch (error) {
             console.error('Worker proxy error:', error.message);
-            res.status(502).send('// Worker unavailable');
+            // Зеркало молчит — отдаём версию из public. Без воркера каталог
+            // не работает вообще, так что старая копия лучше 502
+            const ok = await sendLocalFile(res, path.join(publicDir, 'js', 'catalog-worker.js'));
+            if (!ok && !res.headersSent) res.status(502).send('// Worker unavailable');
         }
     }));
 
@@ -47,7 +96,10 @@ function createProxyRoutes(ctx) {
         // правки public/js/torrents-worker.js не было видно вообще ничем.
         if (req.query.local === '1') {
             res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
-            return res.sendFile(path.join(publicDir, 'js', 'torrents-worker.js'));
+            return sendLocalFile(res, path.join(publicDir, 'js', 'torrents-worker.js'))
+                .then(function (ok) {
+                    if (!ok && !res.headersSent) res.status(404).send('// нет public/js/torrents-worker.js');
+                });
         }
         try {
             const response = await fetch('https://cash94.github.io/msx/js/torrents-worker.js');
@@ -58,7 +110,8 @@ function createProxyRoutes(ctx) {
             res.send(code);
         } catch (error) {
             console.error('Torrents worker proxy error:', error.message);
-            res.status(502).send('// Worker unavailable');
+            const ok = await sendLocalFile(res, path.join(publicDir, 'js', 'torrents-worker.js'));
+            if (!ok && !res.headersSent) res.status(502).send('// Worker unavailable');
         }
     }));
 
@@ -69,7 +122,7 @@ function createProxyRoutes(ctx) {
             const html = await response.text();
             res.send(html);
         } catch (error) {
-            res.sendFile(path.join(publicDir, 'index.html'));
+            await sendLocalFile(res, path.join(publicDir, 'index.html'));
         }
     }));
 
