@@ -168,13 +168,31 @@ class ModuleLoader {
 
         const meta = this._getRegistry()[name] || { name, version: '0.0.0' };
 
-        // ★ Вызываем init с контекстом
+        // ★ Вызываем init с контекстом.
+        //
+        // Маршруты, которые модуль повесит на app, запоминаем: Express только
+        // добавляет слои в стек и не умеет их снимать. Без этого перезагрузка
+        // модуля не заменяет его, а кладёт вторую копию ПОД первой — отвечать
+        // продолжает старый код (стек обходится по порядку), а его замыкания,
+        // кэши и таймеры остаются жить. Тридцатиминутная проверка обновлений
+        // повторяет это на каждой новой версии.
+        //
+        // Слои определяем срезом стека: init выполняется синхронно, поэтому
+        // всё, что появилось между двумя замерами, принадлежит модулю.
+        // Маршрут, зарегистрированный отложенно (из setTimeout), сюда не
+        // попадёт — такие модули по-прежнему требуют перезапуска сервера.
+        const router = this._getAppRouter();
+        const stackBefore = router ? router.stack.length : 0;
+
         const instance = moduleExports.init(this.app, this._buildModuleContext(name));
+
+        const layers = router ? router.stack.slice(stackBefore) : [];
 
         this.loaded.set(name, {
             instance,
             meta,
             exports: moduleExports,
+            layers,
             loadedAt: Date.now()
         });
 
@@ -217,6 +235,20 @@ class ModuleLoader {
         // Очищаем кэш require для горячей перезагрузки
         delete require.cache[require.resolve(modPath)];
         return require(modPath);
+    }
+
+    /**
+     * Стек маршрутов Express. В 4.x это app._router (создаётся лениво, к моменту
+     * attach уже есть), в 5.x — app.router. Обращаться к app.router на 4.x
+     * нельзя: там это геттер, который бросает предупреждение об устаревании.
+     */
+    _getAppRouter() {
+        if (!this.app) return null;
+        if (this.app._router && Array.isArray(this.app._router.stack)) return this.app._router;
+        try {
+            if (this.app.router && Array.isArray(this.app.router.stack)) return this.app.router;
+        } catch (e) { /* Express 4: геттер-заглушка */ }
+        return null;
     }
 
     _createScopedConsole(name) {
@@ -287,6 +319,18 @@ class ModuleLoader {
         if (entry.exports && typeof entry.exports.destroy === 'function') {
             try { entry.exports.destroy(); } catch (e) {
                 console.error(`[${name}] destroy() error:`, e);
+            }
+        }
+
+        // Снимаем маршруты модуля со стека Express — иначе выгруженный код
+        // продолжает отвечать (см. комментарий в loadModule)
+        if (entry.layers && entry.layers.length) {
+            const router = this._getAppRouter();
+            if (router) {
+                const before = router.stack.length;
+                router.stack = router.stack.filter((layer) => entry.layers.indexOf(layer) === -1);
+                const removed = before - router.stack.length;
+                if (removed) console.log(`   ↩️ Снято маршрутов ${name}: ${removed}`);
             }
         }
 
