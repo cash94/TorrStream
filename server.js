@@ -66,6 +66,7 @@ const { createFileInfoService } = require('./services/file-info.js');
 const { createFileInfoRoutes } = require('./routes/file-info.js');
 const { createSpeedtestRoutes } = require('./routes/speedtest.js');
 const { createProxyRoutes } = require('./routes/proxy.js');
+const { resolvePublicDir } = require('./lib/public-dir.js');
 const { createMsxRoutes } = require('./routes/msx.js');
 const { createHlsService } = require('./services/hls.js');
 const { createYoutubeService } = require('./services/youtube.js');
@@ -362,7 +363,10 @@ app.use(createMsxRoutes(ctx));
 app.use(createProxyRoutes(ctx));
 app.use('/', createHlsRoutes(ctx));
 app.use('/', createYoutubeRoutes(ctx));
-app.use(express.static('public'));
+// Путь считается, а не берётся относительным: относительный 'public' разрешался
+// от рабочего каталога процесса, и стоило запустить сервер из другого места
+// (автозапуск, служба, ярлык) — раздача отваливалась. См. lib/public-dir.js.
+app.use(express.static(resolvePublicDir()));
 app.use('/hls', createTrafficTracker(ctx));
 
 app.use('/hls', express.static(HLS_DIR));
