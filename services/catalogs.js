@@ -10,7 +10,19 @@ const CATALOG_SOURCES = {
     cartoons: 'https://cash94.github.io/releases/cartoons_id.json',
     anime: 'https://cash94.github.io/releases/anime_id.json',
     quadhd: 'https://cash94.github.io/releases/4k_id.json',
-    legends: 'https://cash94.github.io/releases/legends_id.json'
+    legends: 'https://cash94.github.io/releases/legends_id.json',
+    // Подборки Кинопоиска. Собирает тот же парсер (releases/kp.go), формат тот
+    // же, поэтому и путь тот же: сюда попадают только крупные подборки, где
+    // элементов больше пятидесяти. Мелкие остаются рядами главной и приходят
+    // из модуля kinopoisk-collections.
+    kp_popular: 'https://cash94.github.io/releases/kp_popular_id.json',
+    kp_pop_movies: 'https://cash94.github.io/releases/kp_pop_movies_id.json',
+    kp_pop_series: 'https://cash94.github.io/releases/kp_pop_series_id.json',
+    kp_top250: 'https://cash94.github.io/releases/kp_top250_id.json',
+    kp_top250_tv: 'https://cash94.github.io/releases/kp_top250_tv_id.json',
+    kp_family: 'https://cash94.github.io/releases/kp_family_id.json',
+    kp_comics: 'https://cash94.github.io/releases/kp_comics_id.json',
+    kp_love: 'https://cash94.github.io/releases/kp_love_id.json'
 };
 
 const CATALOG_DISPLAY_NAMES = {
@@ -20,7 +32,15 @@ const CATALOG_DISPLAY_NAMES = {
     cartoons_tv: '🐼 Мультсериалы',
     anime: '🌸 Аниме',
     quadhd: '🎞️ QuadHD (4K)',
-    legends: '🏆 Легенды'
+    legends: '🏆 Легенды',
+    kp_popular: '🔥 Кинопоиск · Популярное',
+    kp_pop_movies: '🔥 Кинопоиск · Популярные фильмы',
+    kp_pop_series: '🔥 Кинопоиск · Популярные сериалы',
+    kp_top250: '⭐ Кинопоиск · Топ 250 фильмов',
+    kp_top250_tv: '⭐ Кинопоиск · Топ 250 сериалов',
+    kp_family: '👨‍👩‍👧 Кинопоиск · Семейное',
+    kp_comics: '🦸 Кинопоиск · Комиксы',
+    kp_love: '💗 Кинопоиск · Про любовь'
 };
 
 function createCatalogsService(ctx) {
