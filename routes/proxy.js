@@ -10,16 +10,23 @@ function createProxyRoutes(ctx) {
     // GET / — главная страница (прокси на GitHub, fallback на локальный файл)
     router.get('/', asyncHandler(async (req, res) => {
         try {
+            res.sendFile(path.join(publicDir, 'index.html'));
+        } catch (error) {
             const response = await fetch('https://cash94.github.io/msx/index.html');
             const html = await response.text();
             res.send(html);
-        } catch (error) {
-            res.sendFile(path.join(publicDir, 'index.html'));
         }
     }));
 
     // GET /catalog-worker.js
     router.get('/catalog-worker.js', asyncHandler(async (req, res) => {
+        // ?local=1 — отдаём файл из public/js, как и torrents-worker.js ниже.
+        // Без этого воркер всегда приезжал с зеркала, и правки
+        // public/js/catalog-worker.js не было видно даже при локальной отладке.
+        if (req.query.local === '1') {
+            res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+            return res.sendFile(path.join(publicDir, 'js', 'catalog-worker.js'));
+        }
         try {
             const response = await fetch('https://cash94.github.io/msx/js/catalog-worker.js');
             if (!response.ok) throw new Error('GitHub: HTTP ' + response.status);
@@ -35,6 +42,13 @@ function createProxyRoutes(ctx) {
 
     // GET /torrents-worker.js
     router.get('/torrents-worker.js', asyncHandler(async (req, res) => {
+        // ?local=1 — отдаём файл из public/js, как и остальные модули при
+        // локальной отладке. Без этого воркер всегда приезжал с зеркала, и
+        // правки public/js/torrents-worker.js не было видно вообще ничем.
+        if (req.query.local === '1') {
+            res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+            return res.sendFile(path.join(publicDir, 'js', 'torrents-worker.js'));
+        }
         try {
             const response = await fetch('https://cash94.github.io/msx/js/torrents-worker.js');
             if (!response.ok) throw new Error('HTTP ' + response.status);

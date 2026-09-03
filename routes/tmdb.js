@@ -1,5 +1,5 @@
 const { Router } = require('express');
-const { tmdbSearchSchema, tmdbIdSchema, tmdbSeasonSchema, tmdbCollectionSchema, validate } = require('../lib/validation');
+const { tmdbSearchSchema, tmdbIdSchema, tmdbSeasonSchema, tmdbPersonSchema, tmdbCollectionSchema, validate } = require('../lib/validation');
 const asyncHandler = require('../lib/async-handler.js');
 
 // ==================== Подборки главной страницы ====================
@@ -30,6 +30,34 @@ const COLLECTION_ITEMS_LIMIT = 20;
 // телевизоров в одной сети не должны дёргать зеркало каждый своим запросом.
 const COLLECTION_CACHE_TTL_MS = 3 * 24 * 60 * 60 * 1000;
 const collectionCache = new Map();
+
+// ==================== Фильмография актёра ====================
+//
+// Сколько работ отдаём на одного человека. У актёров с длинной карьерой
+// combined_credits это несколько сотен позиций, и хвост там — эпизодические
+// роли в сериалах, которые никто не листает.
+const PERSON_CREDITS_LIMIT = 100;
+// Фильмография меняется реже подборок, но горизонт держим общий: смысл кэша
+// тот же — не гонять зеркало на каждый заход в карточку.
+const personCreditsCache = new Map();
+
+// Жанры TMDB, которые в фильмографию не входят: ток-шоу, новости, реалити.
+// Актёр там присутствует как гость, а не как роль.
+const PERSON_SKIP_GENRES = [10767, 10763, 10764];
+
+/**
+ * Насколько работа известна: средняя оценка, взвешенная числом голосов.
+ *
+ * Голая popularity не годится — она мерит трафик страницы TMDB за неделю, и
+ * наверх лезут свежие релизы и многолетние шоу. Формула та же, которой ранжирует
+ * подборки парсер (releases/collections.go): vote_average * ln(vote_count).
+ */
+function rankCredit(raw) {
+    const avg = typeof raw.vote_average === 'number' ? raw.vote_average : 0;
+    const count = typeof raw.vote_count === 'number' ? raw.vote_count : 0;
+    if (avg <= 0 || count <= 0) return 0;
+    return avg * Math.log(count + 1);
+}
 
 function createTmdbRoutes(ctx) {
     const router = Router();
@@ -283,6 +311,85 @@ function createTmdbRoutes(ctx) {
         } catch (error) {
             console.error('❌ Ошибка TMDB прокси (сезоны):', error);
             res.status(500).json({ error: 'Ошибка при запросе к TMDB', details: error.message });
+        }
+    }));
+
+    // GET /api/tmdb/person/credits?id=6193
+    //
+    // Фильмография актёра для сетки каталога: по нажатию на карточку в ряду
+    // «В главных ролях» (public/js/catalog.js). Берём combined_credits, то есть
+    // фильмы и сериалы одним списком — они и показываются вперемешку, каждый со
+    // своим media_type.
+    //
+    // Проекция та же, что у /api/tmdb/collection, плюс character: у карточки
+    // каталога есть подпись, и роль в ней уместнее года.
+    router.get('/tmdb/person/credits', validate(tmdbPersonSchema, 'query'), asyncHandler(async (req, res) => {
+        const { id } = req.validated;
+
+        const cached = personCreditsCache.get(id);
+        if (cached && Date.now() - cached.ts < COLLECTION_CACHE_TTL_MS) {
+            return res.json({ success: true, personId: id, cached: true, items: cached.items });
+        }
+
+        const protocol = req.protocol || (req.headers['x-forwarded-proto'] || 'http').split(',')[0];
+        const url = `${protocol}://tsapi.hnar.online/person/${id}/combined_credits` +
+            `?api_key=${tmdb.TMDB_API_KEY}&language=ru-RU`;
+
+        try {
+            console.log(`🔍 Прокси запрос к TMDB (фильмография ${id}): ${url}`);
+            const response = await fetch(url);
+            if (!response.ok) throw new Error(`HTTP ${response.status}`);
+            const data = await response.json();
+            const cast = Array.isArray(data && data.cast) ? data.cast : [];
+
+            // Один и тот же фильм приходит дважды, когда у актёра в нём две роли
+            // (или роль и камео). В сетке это две одинаковые карточки, а ещё
+            // сбитый loadedItemIds на клиенте, поэтому склеиваем по id+типу.
+            const seen = new Set();
+            const items = [];
+            for (const raw of cast) {
+                if (!raw || !raw.poster_path || !raw.id) continue;   // без постера карточка пустая
+                const mediaType = raw.media_type === 'tv' ? 'tv' : 'movie';
+                // Гостевые появления в себе самом — не фильмография. Их много
+                // (одно ток-шоу это десятки выпусков), а популярность у
+                // многолетнего шоу такая, что оно вытесняет наверх всё
+                // остальное. Отсекаем по жанру передачи и по роли «Self».
+                if (PERSON_SKIP_GENRES.some((g) => (raw.genre_ids || []).includes(g))) continue;
+                if (/^self\b/i.test(raw.character || '')) continue;
+                const uid = `${raw.id}_${mediaType}`;
+                if (seen.has(uid)) continue;
+                seen.add(uid);
+                items.push({
+                    id: raw.id,
+                    media_type: mediaType,
+                    title: raw.title || raw.name || '',
+                    character: raw.character || '',
+                    poster_path: raw.poster_path,
+                    vote_average: typeof raw.vote_average === 'number' ? raw.vote_average : null,
+                    release_date: raw.release_date || raw.first_air_date || null,
+                    backdrop_path: raw.backdrop_path || null,
+                    overview: raw.overview || '',
+                    genre_ids: Array.isArray(raw.genre_ids) ? raw.genre_ids.slice(0, 4) : [],
+                    rank: rankCredit(raw)
+                });
+            }
+
+            // Порядок TMDB в combined_credits — хронологический вперемешку с
+            // мусором, поэтому сортируем сами: сверху то, чем актёр известен.
+            items.sort((a, b) => b.rank - a.rank);
+
+            const top = items.slice(0, PERSON_CREDITS_LIMIT);
+            for (const it of top) delete it.rank;   // клиенту оно не нужно
+
+            personCreditsCache.set(id, { ts: Date.now(), items: top });
+            res.json({ success: true, personId: id, cached: false, items: top });
+        } catch (error) {
+            console.error(`❌ Ошибка TMDB прокси (фильмография ${id}):`, error.message);
+            // Просроченный кэш лучше пустой сетки
+            if (cached) {
+                return res.json({ success: true, personId: id, cached: true, stale: true, items: cached.items });
+            }
+            res.status(502).json({ success: false, error: 'Ошибка при запросе к TMDB', details: error.message });
         }
     }));
 
