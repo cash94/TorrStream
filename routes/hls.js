@@ -5,6 +5,10 @@ const crypto = require('crypto');
 const { hlsStreamSchema, hlsSeekSchema, hlsCleanupSchema, streamPauseResumeSchema, validate } = require('../lib/validation');
 const asyncHandler = require('../lib/async-handler.js');
 const windowsPause = require('../windows-pause.js');
+const { isAllowedInputUrl } = require('../lib/ffprobe.js');
+
+// Клиент шлёт dv и строкой (query), и boolean (JSON-тело перемотки)
+const parseDv = (v) => v === true || v === 'true' || v === '1';
 
 function createHlsRoutes(ctx) {
     const router = Router();
@@ -22,11 +26,11 @@ function createHlsRoutes(ctx) {
         const audioTrack = req.query.audio ? parseInt(req.query.audio) : null;
         const multiChannel = req.query.multiChannel === 'true' || req.query.multiChannel === '1';
         const subTrack = req.query.sub && req.query.sub != -1 ? parseInt(req.query.sub) : null;
-        const dv = req.query.dv === 'true';
+        const dv = parseDv(req.query.dv);
         const clientId = req.clientId;
 
         const decodedUrl = decodeURIComponent(videoUrl);
-        try { new URL(decodedUrl); } catch (e) { return res.status(400).json({ error: 'Некорректный URL' }); }
+        if (!isAllowedInputUrl(decodedUrl)) return res.status(400).json({ error: 'Некорректный URL' });
 
         const ffmpegAvailable = await binaries.checkFfmpeg();
         if (!ffmpegAvailable) return res.status(500).json({ error: 'FFmpeg не установлен' });
@@ -52,7 +56,7 @@ function createHlsRoutes(ctx) {
     router.post('/hls/stream/seek', validate(hlsSeekSchema, 'body'), asyncHandler(async (req, res) => {
         const { streamId, seekTime, duration, sub, dv } = req.body;
         const clientId = req.clientId;
-        const dvParam = dv === 'true';
+        const dvParam = parseDv(dv);
 
         await hls.queueOperation(streamId, async () => {
             const oldStream = activeStreams.get(streamId);
@@ -62,27 +66,43 @@ function createHlsRoutes(ctx) {
             const clientSet = new Set(oldStream.clients);
             const audioTrack = oldStream.audioTrack;
             const multiChannel = oldStream.multiChannel || false;
-            const oldOutputDir = oldStream.outputDir;
             const subTrack = sub != -1 ? parseInt(sub) : null;
             const durationTime = parseFloat(duration);
-            const masterMeta = oldStream.masterMeta;
+            // master.m3u8 зависит от режима DV — при его смене собираем заново
+            const masterMeta = oldStream.dv === dvParam ? oldStream.masterMeta : null;
 
-            if (oldStream.process) await hls.killFfmpegProcess(oldStream.process, streamId);
-            activeStreams.delete(streamId);
-            if (oldOutputDir) {
-                await hls.cleanupStreamDir(streamId, oldOutputDir).catch(() => { });
-            }
+            // Старый ffmpeg не убиваем, а приостанавливаем: данные с TorrServer
+            // он больше не тянет, но его сегменты остаются на месте, пока новый
+            // не отдаст первый. Прежде папка стиралась сразу, и плеер в это
+            // время получал 404.
+            await hls.suspendStream(oldStream);
 
             const client = clients.getClientFromCache(clientId);
             const torrServerUrl = client?.torrentServer?.url || null;
-            const result = await hls.createHLSStream(videoUrl, streamId, seekTime, torrServerUrl, audioTrack, true, multiChannel, durationTime, clientId, subTrack, masterMeta, dvParam);
+            let result;
+            try {
+                result = await hls.createHLSStream(
+                    videoUrl, streamId, seekTime, torrServerUrl, audioTrack, true, multiChannel,
+                    durationTime, clientId, subTrack, masterMeta, dvParam,
+                    (oldStream.generation || 0) + 1
+                );
+            } catch (e) {
+                // Новый поток не поднялся — возвращаем старый в работу,
+                // чтобы воспроизведение продолжилось с прежнего места
+                if (activeStreams.get(streamId) !== oldStream) activeStreams.set(streamId, oldStream);
+                await hls.resumeStream(oldStream);
+                throw e;
+            }
+
+            hls.retireStream(oldStream);
+
             const newStreamObj = activeStreams.get(streamId);
             if (newStreamObj) {
                 clientSet.forEach(c => newStreamObj.clients.add(c));
             }
             res.json({
                 success: true, streamId,
-                playlistUrl: `/hls/${streamId}/master.m3u8`,
+                playlistUrl: result.playlistUrl,
                 duration: result.duration, originalDuration: result.originalDuration,
                 seekOffset: seekTime, audioTrack, multiChannel, clientId, sub
             });
@@ -94,26 +114,28 @@ function createHlsRoutes(ctx) {
     }));
 
     // GET /hls/status/:streamId
-    router.get('/hls/status/:streamId', (req, res) => {
+    router.get('/hls/status/:streamId', asyncHandler(async (req, res) => {
         const clientId = req.clientId;
         const stream = activeStreams.get(req.params.streamId);
         if (!stream) return res.status(404).json({ error: 'Поток не найден' });
-        let files = [];
-        try {
-            files = fs.existsSync(stream.outputDir) ? fs.readdirSync(stream.outputDir) : [];
-        } catch (e) { }
+        const exists = (p) => fs.promises.access(p).then(() => true, () => false);
+        const [files, initExists, playlistExists] = await Promise.all([
+            fs.promises.readdir(stream.outputDir).catch(() => []),
+            exists(stream.initPath),
+            exists(stream.playlistPath)
+        ]);
         res.json({
             id: stream.id, url: stream.url, uptime: Date.now() - stream.startTime,
             clients: stream.clients.size, clientsList: Array.from(stream.clients),
             videoInfo: stream.videoInfo, duration: stream.duration,
             originalDuration: stream.originalDuration, seekOffset: stream.seekOffset,
             audioTrack: stream.audioTrack, filesCount: files.length,
-            initExists: fs.existsSync(stream.initPath),
-            playlistExists: fs.existsSync(stream.playlistPath),
+            initExists, playlistExists,
             ffmpegRunning: stream.process && !stream.process.killed,
-            hasClient: stream.clients.has(clientId)
+            hasClient: stream.clients.has(clientId),
+            dv: stream.dv
         });
-    });
+    }));
 
     // POST /hls/stop/:streamId
     router.post('/hls/stop/:streamId', asyncHandler(async (req, res) => {
@@ -123,7 +145,7 @@ function createHlsRoutes(ctx) {
         if (stream.timeout) clearTimeout(stream.timeout);
         if (stream.process) await hls.killFfmpegProcess(stream.process, stream.id);
         activeStreams.delete(streamId);
-        await hls.cleanupStreamDir(streamId, stream.outputDir);
+        await hls.cleanupStreamDir(streamId, stream.rootDir || stream.outputDir);
         res.json({ success: true });
     }));
 
@@ -136,7 +158,9 @@ function createHlsRoutes(ctx) {
         }
         const keepFrom = parseInt(req.validated.keepFromSegment, 10);
 
-        const streamDir = path.join(ctx.HLS_DIR, streamId);
+        // Сегменты лежат в папке текущего поколения потока
+        const stream = activeStreams.get(streamId);
+        const streamDir = stream?.outputDir || path.join(ctx.HLS_DIR, streamId);
         try { await fs.promises.access(streamDir); } catch (e) {
             return res.status(404).json({ error: 'Директория потока не найдена' });
         }
@@ -151,7 +175,6 @@ function createHlsRoutes(ctx) {
         segments.sort((a, b) => a.number - b.number);
 
         const currentCount = segments.length;
-        const stream = activeStreams.get(streamId);
         const toDelete = segments.filter(s => s.number < keepFrom);
         const deletePromises = toDelete.map(seg =>
             fs.promises.unlink(path.join(streamDir, seg.file)).catch(() => null));
@@ -242,6 +265,7 @@ function createHlsRoutes(ctx) {
         const videoUrl = req.query.url;
         if (!videoUrl) return res.status(400).json({ error: 'URL не указан' });
         const decodedUrl = decodeURIComponent(videoUrl);
+        if (!isAllowedInputUrl(decodedUrl)) return res.status(400).json({ error: 'Некорректный URL' });
         const [info, duration] = await Promise.all([
             hls.detectVideoCodec(decodedUrl).catch(() => ({ codec: 'unknown' })),
             hls.getVideoDuration(decodedUrl)

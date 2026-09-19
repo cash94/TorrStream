@@ -1,6 +1,15 @@
 const { Router } = require('express');
 const asyncHandler = require('../lib/async-handler.js');
 
+const { isAllowedInputUrl } = require('../lib/ffprobe.js');
+
+// Один заранее заполненный чанк на все загрузки. Прежде буфер 256 КБ
+// заполнялся побайтно в JS на каждый чанк: 800 чанков × 256 000 итераций на
+// тест — около 200 млн операций в основном потоке.
+const CHUNK_SIZE = 256 * 1024;
+const TEST_CHUNK = Buffer.alloc(CHUNK_SIZE);
+for (let i = 0; i < CHUNK_SIZE; i++) TEST_CHUNK[i] = i & 0xFF;
+
 function createSpeedtestRoutes(ctx) {
     const router = Router();
 
@@ -24,7 +33,6 @@ function createSpeedtestRoutes(ctx) {
         res.setHeader('Expires', '0');
         res.setHeader('X-Test-Id', testId);
 
-        const CHUNK_SIZE = 256 * 1024;
         let sent = 0;
         let isClientConnected = true;
 
@@ -42,10 +50,7 @@ function createSpeedtestRoutes(ctx) {
                 return;
             }
             const chunkSize = Math.min(CHUNK_SIZE, remaining);
-            const buffer = Buffer.alloc(chunkSize);
-            for (let i = 0; i < chunkSize; i++) {
-                buffer[i] = (i & 0xFF);
-            }
+            const buffer = chunkSize === CHUNK_SIZE ? TEST_CHUNK : TEST_CHUNK.subarray(0, chunkSize);
             const canContinue = res.write(buffer);
             sent += chunkSize;
             if (canContinue) {
@@ -67,6 +72,9 @@ function createSpeedtestRoutes(ctx) {
             return res.status(400).json({ error: 'URL не указан' });
         }
 
+        if (!isAllowedInputUrl(torrServerUrl)) {
+            return res.status(400).json({ error: 'Некорректный URL' });
+        }
         const cleanUrl = torrServerUrl.replace(/\/$/, '');
         const testUrl = `${cleanUrl}/download/200`;
         console.log(`📊 SpeedTest: серверный замер ${testUrl}`);
@@ -75,8 +83,11 @@ function createSpeedtestRoutes(ctx) {
         let receivedLength = 0;
         let timedOut = false;
 
+        const controller = new AbortController();
         const timeoutId = setTimeout(() => {
             timedOut = true;
+            // Прекращаем загрузку, иначе тело докачивалось бы в фоне
+            controller.abort();
             console.log(`⏱️ Таймаут 20 секунд, получено ${(receivedLength / (1024 * 1024)).toFixed(0)} MB`);
         }, TIMEOUT_MS);
 
@@ -84,7 +95,13 @@ function createSpeedtestRoutes(ctx) {
         const headers = {};
         if (authHeader) headers['Authorization'] = authHeader;
 
-        const response = await fetch(testUrl, { method: 'GET', headers });
+        let response;
+        try {
+            response = await fetch(testUrl, { method: 'GET', headers, signal: controller.signal });
+        } catch (e) {
+            clearTimeout(timeoutId);
+            return res.status(502).json({ error: timedOut ? 'Таймаут подключения к TorrServer' : e.message });
+        }
         if (!response.ok) {
             clearTimeout(timeoutId);
             if (response.status === 401) {
@@ -94,12 +111,20 @@ function createSpeedtestRoutes(ctx) {
         }
 
         const reader = response.body.getReader();
-        while (!timedOut) {
-            const result = await reader.read();
-            if (result.done) break;
-            receivedLength += result.value.length;
+        try {
+            while (!timedOut) {
+                const result = await reader.read();
+                if (result.done) break;
+                receivedLength += result.value.length;
+            }
+        } catch (e) {
+            if (!timedOut) {
+                clearTimeout(timeoutId);
+                return res.status(502).json({ error: e.message });
+            }
         }
         clearTimeout(timeoutId);
+        reader.cancel().catch(() => { });
 
         const endTime = Date.now();
         const durationSec = (endTime - startTime) / 1000;

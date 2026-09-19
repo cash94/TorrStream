@@ -14,7 +14,6 @@ function createFileInfoRoutes(ctx) {
 
         const cachedData = fileInfo.getFromCache(hash, fileId);
         if (cachedData) {
-            console.log(`📦 Используем кэшированную информацию для ${hash}/${fileId}`);
             return res.json(cachedData);
         }
 
@@ -25,7 +24,7 @@ function createFileInfoRoutes(ctx) {
         }
 
         const fileUrl = `${torrServerUrl}/play/${hash}/${fileId}`;
-        console.log(`🔍 Запрос информации о файле через Worker: ${fileUrl}`);
+        console.log(`🔍 Запрос информации о файле: ${fileUrl}`);
         const responseData = await fileInfo.getFileInfoViaWorker(fileUrl);
         fileInfo.saveToCache(hash, fileId, responseData);
         console.log(`💾 Сохранена информация в кэш для ${hash}/${fileId}`);

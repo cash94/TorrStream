@@ -10,7 +10,6 @@ function createStatusRoutes(ctx) {
     const clients = ctx.services.clients;
     const catalogs = ctx.services.catalogs;
     const { activeStreams, config } = ctx;
-    const { CATALOG_DIR } = config;
 
     // GET /status
     router.get('/status', asyncHandler(async (req, res) => {
@@ -84,7 +83,8 @@ function createStatusRoutes(ctx) {
             },
             system: systemInfo,
             storage: {
-                catalog: { path: CATALOG_DIR, ...stats.catalog },
+                // Каталоги лежат в БД (таблица catalogs)
+                catalog: { path: config.DB_PATH, ...stats.catalog },
                 hls: { path: ctx.HLS_DIR, ...stats.hls },
                 cache: { path: config.CACHE_DIR, ...stats.cache },
                 // Шесть разделов ниже переехали в БД. Ключи и fileCount на
@@ -108,7 +108,7 @@ function createStatusRoutes(ctx) {
                 ytdlpAvailable: await binaries.checkYtDlp(),
                 activeStreamsCount: activeStreams.size,
                 totalCatalogsLoaded: Object.keys(CATALOG_SOURCES).filter(name =>
-                    fs.existsSync(path.join(CATALOG_DIR, `${name}.json`))).length,
+                    catalogs.getEntry(name)).length,
                 totalCatalogsCount: Object.keys(CATALOG_SOURCES).length
             }
         });

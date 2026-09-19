@@ -28,11 +28,38 @@ function sendLocalFile(res, filePath) {
  * Порядок именно такой: на зеркале лежит свежая версия фронта, а файл внутри
  * сборки застывает на день компиляции. Локальный нужен, когда сети нет.
  */
-async function sendMirrorOrLocal(res, mirrorUrl, filePath, contentType) {
+// Ответы зеркала кэшируются в памяти: прежде главная страница и воркеры
+// запрашивались с GitHub на КАЖДУЮ загрузку, без таймаута — медленное зеркало
+// превращалось в медленный старт приложения на телевизоре.
+const MIRROR_TTL_MS = 5 * 60 * 1000;
+const MIRROR_TIMEOUT_MS = 8000;
+const mirrorCache = new Map(); // url -> { body, at }
+
+/**
+ * Текст с зеркала: свежий кэш → запрос → устаревший кэш при ошибке.
+ * @returns {Promise<string>} бросает, если нет ни ответа, ни кэша
+ */
+async function fetchMirror(url) {
+    const cached = mirrorCache.get(url);
+    if (cached && Date.now() - cached.at < MIRROR_TTL_MS) return cached.body;
     try {
-        const response = await fetch(mirrorUrl);
+        const response = await fetch(url, { signal: AbortSignal.timeout(MIRROR_TIMEOUT_MS) });
         if (!response.ok) throw new Error('HTTP ' + response.status);
         const body = await response.text();
+        mirrorCache.set(url, { body, at: Date.now() });
+        return body;
+    } catch (e) {
+        if (cached) {
+            console.warn('⚠️ Зеркало недоступно (' + url + '):', e.message, '— отдаём копию из памяти');
+            return cached.body;
+        }
+        throw e;
+    }
+}
+
+async function sendMirrorOrLocal(res, mirrorUrl, filePath, contentType) {
+    try {
+        const body = await fetchMirror(mirrorUrl);
         if (contentType) res.setHeader('Content-Type', contentType);
         res.send(body);
         return;
@@ -74,9 +101,7 @@ function createProxyRoutes(ctx) {
                 });
         }
         try {
-            const response = await fetch('https://cash94.github.io/msx/js/catalog-worker.js');
-            if (!response.ok) throw new Error('GitHub: HTTP ' + response.status);
-            const code = await response.text();
+            const code = await fetchMirror('https://cash94.github.io/msx/js/catalog-worker.js');
             res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
             res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
             res.send(code);
@@ -102,9 +127,7 @@ function createProxyRoutes(ctx) {
                 });
         }
         try {
-            const response = await fetch('https://cash94.github.io/msx/js/torrents-worker.js');
-            if (!response.ok) throw new Error('HTTP ' + response.status);
-            const code = await response.text();
+            const code = await fetchMirror('https://cash94.github.io/msx/js/torrents-worker.js');
             res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
             res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
             res.send(code);
@@ -118,8 +141,7 @@ function createProxyRoutes(ctx) {
     // GET /potate
     router.get('/potate', asyncHandler(async (req, res) => {
         try {
-            const response = await fetch('https://cash94.github.io/msx/potate.html');
-            const html = await response.text();
+            const html = await fetchMirror('https://cash94.github.io/msx/potate.html');
             res.send(html);
         } catch (error) {
             await sendLocalFile(res, path.join(publicDir, 'index.html'));
