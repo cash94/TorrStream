@@ -4,15 +4,8 @@ const cors = require('cors');
 const { spawn } = require('child_process');
 const fs = require('fs');
 const path = require('path');
-const crypto = require('crypto');
-const https = require('https');
-const http = require('http');
-const os = require('os');
 const windowsPause = require('./windows-pause.js');
-const AdmZip = require('adm-zip');
 const compression = require('compression');
-const { Worker } = require('worker_threads');
-const { LRUCache } = require('./lib/lru-cache.js');
 const { importLegacyDirectories } = require('./lib/import-json.js');
 const config = require('./lib/config.js');
 const {
@@ -42,6 +35,7 @@ const { createContext } = require('./lib/context.js');
 const requireAdmin = require('./middleware/require-admin.js');
 const errorHandler = require('./middleware/error-handler.js');
 const createClientIdMiddleware = require('./middleware/client-id.js');
+const { createProbeService } = require('./services/probe.js');
 const { createClientsService } = require('./services/clients.js');
 const { createHistoryService } = require('./services/history.js');
 const { createHistoryRoutes } = require('./routes/history.js');
@@ -74,94 +68,12 @@ const { createHlsRoutes } = require('./routes/hls.js');
 const { createYoutubeRoutes } = require('./routes/youtube.js');
 
 
-// ============ ПУЛ WORKER THREADS ============
-class WorkerPool {
-  constructor(workerPath, maxWorkers = 4, workerData = null) {
-    this.workerPath = workerPath;
-    this.maxWorkers = maxWorkers;
-    this.workerData = workerData;
-    this.workers = [];
-    this.taskQueue = [];
-    this.activeWorkers = new Set();
-  }
-
-  getWorker() {
-    for (const worker of this.workers) {
-      if (!this.activeWorkers.has(worker)) {
-        this.activeWorkers.add(worker);
-        return worker;
-      }
-    }
-    if (this.workers.length < this.maxWorkers) {
-      const worker = new Worker(this.workerPath, this.workerData ? { workerData: this.workerData } : undefined);
-      this.workers.push(worker);
-      this.activeWorkers.add(worker);
-      worker.on('message', () => {
-        this.activeWorkers.delete(worker);
-        this.processQueue();
-      });
-      worker.on('error', () => {
-        this.activeWorkers.delete(worker);
-        this.processQueue();
-      });
-      return worker;
-    }
-    return null;
-  }
-
-  processQueue() {
-    if (this.taskQueue.length === 0) return;
-    const worker = this.getWorker();
-    if (!worker) return;
-    const { task, resolve, reject } = this.taskQueue.shift();
-    const messageHandler = (result) => {
-      worker.removeListener('message', messageHandler);
-      worker.removeListener('error', errorHandler);
-      if (result.success) {
-        resolve(result);
-      } else {
-        reject(new Error(result.error));
-      }
-    };
-    const errorHandler = (error) => {
-      worker.removeListener('message', messageHandler);
-      worker.removeListener('error', errorHandler);
-      reject(error);
-    };
-    worker.once('message', messageHandler);
-    worker.once('error', errorHandler);
-    worker.postMessage(task);
-  }
-
-  run(task) {
-    return new Promise((resolve, reject) => {
-      this.taskQueue.push({ task, resolve, reject });
-      this.processQueue();
-    });
-  }
-
-  destroy() {
-    for (const worker of this.workers) {
-      worker.terminate();
-    }
-    this.workers = [];
-    this.activeWorkers.clear();
-  }
-}
-
-// Создаем пулы воркеров
-const jsonWorkerPool = new WorkerPool(path.join(__dirname, 'workers/json-processor.js'), 4);
-const gzipWorkerPool = new WorkerPool(path.join(__dirname, 'workers/gzip-processor.js'), 2);
-// Путь к ffprobe передаём через workerData, чтобы не дублировать его в воркере
-const ffprobeWorkerPool = new WorkerPool(path.join(__dirname, 'workers/ffprobe-processor.js'), 4, {
-  ffprobePath: config.FFPROBE_PATH
-});
-
-console.log('✅ Worker pools инициализированы');
+// Пулы воркеров, кэши и общее состояние живут в ctx (lib/context.js).
+// Прежде здесь была вторая копия WorkerPool, трёх пулов, ffprobe-кэшей и Map
+// потоков — не использовались или затеняли поля ctx (модули получали пустой
+// activeStreams вместо настоящего).
 
 const app = express();
-const asyncHandler = fn => (req, res, next) =>
-  Promise.resolve(fn(req, res, next)).catch(next);
 const PORT = process.env.PORT || 3000;
 
 // Платформа и пути к бинарникам — из lib/config.js (переопределяются через env)
@@ -185,36 +97,28 @@ if (PSSUSPEND_PATH) {
 // Рабочие директории — из lib/config.js.
 // Каталогов с JSON-файлами больше нет: их содержимое переехало в одну БД
 // (config.DB_PATH), а сама она создаётся в lib/db.js.
-const { APP_DIR, CACHE_DIR, CATALOG_DIR } = config;
+const { APP_DIR, CACHE_DIR } = config;
 
-async function createMacOsRamDisk() {
-  const RAMDISK_NAME = 'VidaaRAMDisk';
-  const RAMDISK_PATH = `/Volumes/${RAMDISK_NAME}`;
-
-  // Проверяем, существует ли уже RAM-диск
-  if (fs.existsSync(RAMDISK_PATH)) {
-    console.log(`⚡ RAM-диск уже существует: ${RAMDISK_PATH}`);
-    return RAMDISK_PATH;
-  }
-
-  // Пробуем использовать готовый скрипт, если он существует
+/**
+ * Пытается создать RAM-диск на macOS готовым скриптом. Синхронно и до старта:
+ * прежде это делалось в фоне после того, как HLS_DIR уже был отдан в ctx и
+ * express.static, так что переключение на RAM-диск ни на что не влияло.
+ */
+function createMacOsRamDisk() {
+  const RAMDISK_PATH = '/Volumes/VidaaRAMDisk';
   const scriptPath = '/opt/Vidaa/create-ramdisk.sh';
-  if (fs.existsSync(scriptPath)) {
-    try {
-      console.log(`🔧 Запуск скрипта создания RAM-диска: ${scriptPath}`);
-      const { execSync } = require('child_process');
-      execSync(`bash "${scriptPath}"`, { stdio: 'ignore', timeout: 10000 });
-
-      // Проверяем, создался ли RAM-диск
-      if (fs.existsSync(RAMDISK_PATH)) {
-        console.log(`✅ RAM-диск создан через скрипт: ${RAMDISK_PATH}`);
-        return RAMDISK_PATH;
-      }
-    } catch (e) {
-      console.warn(`⚠️ Скрипт создания RAM-диска не сработал: ${e.message}`);
+  if (!fs.existsSync(scriptPath)) return null;
+  try {
+    console.log(`🔧 Запуск скрипта создания RAM-диска: ${scriptPath}`);
+    const { execFileSync } = require('child_process');
+    execFileSync('bash', [scriptPath], { stdio: 'ignore', timeout: 10000 });
+    if (fs.existsSync(RAMDISK_PATH)) {
+      console.log(`✅ RAM-диск создан через скрипт: ${RAMDISK_PATH}`);
+      return RAMDISK_PATH;
     }
+  } catch (e) {
+    console.warn(`⚠️ Скрипт создания RAM-диска не сработал: ${e.message}`);
   }
-
   return null;
 }
 
@@ -244,22 +148,15 @@ if (process.env.HLS_DIR) {
     HLS_DIR = macRamDiskPath;
     console.log(`⚡ HLS использует RAM-диск: ${HLS_DIR}`);
   } else {
-    // Пытаемся создать RAM-диск автоматически
     console.log('🔍 RAM-диск не найден, пытаемся создать автоматически...');
-    createMacOsRamDisk().then(ramPath => {
-      if (ramPath && fs.existsSync(ramPath)) {
-        HLS_DIR = ramPath;
-        console.log(`⚡ HLS переключен на RAM-диск: ${HLS_DIR}`);
-      } else {
-        console.log(`💾 Не удалось создать RAM-диск, HLS использует обычный диск: ${HLS_DIR}`);
-      }
-    }).catch(e => {
-      console.error(`❌ Ошибка создания RAM-диска: ${e.message}`);
-    });
-
-    // По умолчанию используем обычную папку (пока RAM-диск создается в фоне)
-    HLS_DIR = path.join(APP_DIR, 'hls');
-    console.log(`💾 Временно используется: ${HLS_DIR}`);
+    const ramPath = createMacOsRamDisk();
+    if (ramPath) {
+      HLS_DIR = ramPath;
+      console.log(`⚡ HLS использует RAM-диск: ${HLS_DIR}`);
+    } else {
+      HLS_DIR = path.join(APP_DIR, 'hls');
+      console.log(`💾 Не удалось создать RAM-диск, HLS использует обычный диск: ${HLS_DIR}`);
+    }
   }
 } else {
   // Linux: используем tmpfs если примонтирован, иначе обычную папку
@@ -279,11 +176,12 @@ if (process.env.HLS_DIR) {
 if (!fs.existsSync(APP_DIR)) fs.mkdirSync(APP_DIR, { recursive: true });
 if (!fs.existsSync(CACHE_DIR)) fs.mkdirSync(CACHE_DIR, { recursive: true });
 if (!fs.existsSync(HLS_DIR)) fs.mkdirSync(HLS_DIR, { recursive: true });
-if (!fs.existsSync(CATALOG_DIR)) fs.mkdirSync(CATALOG_DIR, { recursive: true });
 // ---- Контекст и сервисы ----
 const ctx = createContext();
 ctx.HLS_DIR = HLS_DIR;
 ctx.version = version;
+// Проба нужна и file-info, и hls — создаётся раньше них
+ctx.services.probe = createProbeService(ctx);
 ctx.services.clients = createClientsService(ctx);
 ctx.services.history = createHistoryService(ctx);
 ctx.services.timecodes = createTimecodesService(ctx);
@@ -303,15 +201,6 @@ ctx.services.hls = createHlsService(ctx);
 ctx.middleware.requireAdmin = requireAdmin;
 ctx.middleware.errorHandler = errorHandler;
 
-const newStream = new Map();
-
-// Кэши с ограничением размера и эвакуцией (lib/lru-cache.js),
-// чтобы память не росла бесконечно с числом уникальных URL
-const FFPROBE_CACHE_TTL = 24 * 60 * 60 * 1000; // 24 часа
-const AUDIO_STREAMS_CACHE_TTL = 24 * 60 * 60 * 1000; // 24 часа
-const ffprobeCache = new LRUCache(500, FFPROBE_CACHE_TTL);
-const audioStreamsCache = new LRUCache(500, AUDIO_STREAMS_CACHE_TTL);
-
 // ============ ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ (ПЕРЕНЕСЕНЫ В НАЧАЛО) ============
 
 // Вспомогательная функция для форматирования байт
@@ -329,9 +218,6 @@ console.log(`📁 HLS директория: ${HLS_DIR}`);
 // строками, пока у каждого был свой каталог. Теперь адрес у них общий.
 console.log(`🗄️ База данных: ${config.DB_PATH}`);
 
-// Очередь операций для каждого streamId
-const operationQueue = new Map();
-
 app.use(cors({
   origin: true,
   credentials: true,
@@ -339,11 +225,6 @@ app.use(cors({
   allowedHeaders: 'Origin, X-Requested-With, Content-Type, Accept, Range, X-Admin-Token',
   exposedHeaders: 'Content-Length, Content-Range, X-Content-Duration'
 }));
-
-app.use((req, res, next) => {
-  req.clientId = req.clientId;
-  next();
-});
 
 app.use(express.json({ limit: '1mb' }));
 app.use(createClientIdMiddleware(ctx));
@@ -371,18 +252,6 @@ app.use('/hls', createTrafficTracker(ctx));
 
 app.use('/hls', express.static(HLS_DIR));
 
-// ============ ОСТАЛЬНЫЕ ЭНДПОИНТЫ ============
-
-const activeStreams = new Map();
-
-app.use((err, req, res, next) => {
-  console.error(`❌ [${req.method} ${req.originalUrl}] Unhandled error:`, err);
-  if (res.headersSent) return next(err);
-  res.status(err.status || 500).json({
-    success: false,
-    error: err.message || 'Внутренняя ошибка сервера'
-  });
-});
 
 // ============ АВТОЗАПУСК TORRSERVER (ЕСЛИ СУЩЕСТВУЕТ) ============
 const TORRSERVER_PATH = config.TORRSERVER_PATH;
@@ -431,22 +300,27 @@ function stopTorrServer() {
  * пишутся отложенно), потом закрываем соединение с БД — иначе несброшенные
  * байты трафика и последние отметки last_seen потерялись бы.
  */
+let isShutDown = false;
 function shutdown() {
+  // exit срабатывает и после SIGINT/SIGTERM — второй проход не нужен
+  if (isShutDown) return;
+  isShutDown = true;
   ctx.services.clients.flushDirtyClients();
   ctx.services.traffic.flushTrafficToDisk();
   ctx.services.sync.stop();
   ctx.services.status.stop();
   ctx.services.catalogs.stop();
+  ctx.services.clients.stop();
+  // Останавливает таймеры очистки и убивает активные ffmpeg: иначе они
+  // переживали сервер и продолжали писать сегменты
+  ctx.services.hls.stop();
   try {
     ctx.db.close();
   } catch (e) {
     console.error('Ошибка закрытия БД:', e.message);
   }
   stopTorrServer();
-  // Очищаем пулы воркеров
-  jsonWorkerPool.destroy();
-  gzipWorkerPool.destroy();
-  ffprobeWorkerPool.destroy();
+  ctx.destroyWorkers();
 }
 
 process.on('exit', shutdown);
@@ -481,18 +355,6 @@ async function startServer() {
     importLegacyDirectories(ctx.db, config);
   } catch (e) {
     console.error('❌ Миграция JSON → SQLite не удалась:', e.message);
-  }
-
-  console.log(`📁 Каталоги сохраняются в: ${CATALOG_DIR}`);
-
-  // Показываем информацию о загруженных каталогах
-  const catalogsInfo = ctx.services.catalogs.getInfo();
-  const loadedCatalogs = Object.entries(catalogsInfo)
-    .filter(([_, info]) => info.exists)
-    .map(([name, info]) => `${name} (${info.sizeFormatted})`);
-
-  if (loadedCatalogs.length > 0) {
-    console.log(`📚 Загруженные каталоги: ${loadedCatalogs.join(', ')}`);
   }
 
   console.log('🔍 Проверка FFmpeg...');
@@ -535,8 +397,16 @@ async function startServer() {
     console.log('✅ yt-dlp найден');
   }
 
-  // Инициализация каталогов
-  ctx.services.catalogs.initialize();
+  // Инициализация каталогов (из БД; сеть — только если чего-то нет).
+  // Не ждём: первичная загрузка не должна задерживать старт HTTP-сервера.
+  ctx.services.catalogs.initialize().then(() => {
+    const loadedCatalogs = Object.entries(ctx.services.catalogs.getInfo())
+      .filter(([_, info]) => info.exists)
+      .map(([name, info]) => `${name} (${info.sizeFormatted})`);
+    if (loadedCatalogs.length > 0) {
+      console.log(`📚 Загруженные каталоги: ${loadedCatalogs.join(', ')}`);
+    }
+  }).catch(e => console.error('❌ Инициализация каталогов:', e.message));
 
   app.listen(PORT, () => {
 
@@ -551,7 +421,7 @@ async function startServer() {
     //console.log(`💡 Для доступа с других устройств в сети используйте: http://${localIp}:${PORT}`);
     moduleLoader.attach(app, {
       APP_DIR, CACHE_DIR, HLS_DIR, version,
-      activeStreams, formatBytes, getClientId: (req) => ctx.services.clients.getClientId(req), getLocalIpAddress: ctx.services.status.getLocalIpAddress
+      activeStreams: ctx.activeStreams, formatBytes, getClientId: (req) => ctx.services.clients.getClientId(req), getLocalIpAddress: ctx.services.status.getLocalIpAddress
     });
     startTorrServerIfExists();
     console.log(`version: ${version}`);

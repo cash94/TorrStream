@@ -74,19 +74,32 @@ class ModuleLoader {
     /**
      * Скачать и установить модуль
      */
-    async installModule(name, sourceUrl, expectedSha256) {
+    async installModule(name, sourceUrl, expectedSha256, expectedCodeSha256) {
         console.log(`📦 Установка модуля: ${name}`);
 
         const code = await this._httpGet(sourceUrl);
         const version = this._extractVersion(code);
 
-        // ★ Проверка целостности (если указан хэш)
+        // ★ Метка версии. ВНИМАНИЕ: sha256 в реестре считается от строки
+        // ВЕРСИИ, а не от кода, — это маркер обновления, а не проверка
+        // целостности: подменённый код с той же версией её пройдёт. Менять
+        // смысл поля нельзя без правки генератора реестра (все установки
+        // перестали бы сходиться), поэтому оно оставлено как есть.
         if (expectedSha256) {
             const actual = crypto.createHash('sha256').update(version).digest('hex');
             if (actual !== expectedSha256) {
-                throw new Error(`Хэш не совпадает для ${name}: ожидался ${expectedSha256}, получен ${actual}`);
+                throw new Error(`Хэш версии не совпадает для ${name}: ожидался ${expectedSha256}, получен ${actual}`);
             }
-            console.log(`   ✅ SHA-256 проверен`);
+        }
+
+        // ★ Настоящая проверка целостности — по хэшу кода (codeSha256 в реестре).
+        // Пока генератор реестра его не публикует, проверка пропускается.
+        if (expectedCodeSha256) {
+            const actualCode = crypto.createHash('sha256').update(code).digest('hex');
+            if (actualCode !== expectedCodeSha256) {
+                throw new Error(`Хэш кода не совпадает для ${name}: ожидался ${expectedCodeSha256}, получен ${actualCode}`);
+            }
+            console.log(`   ✅ SHA-256 кода проверен`);
         }
 
         const modDir = path.join(this.modulesDir, name);
@@ -103,6 +116,7 @@ class ModuleLoader {
             name,
             sourceUrl,
             sha256: crypto.createHash('sha256').update(version).digest('hex'),
+            codeSha256: crypto.createHash('sha256').update(code).digest('hex'),
             installedAt: Date.now(),
             version: this._extractVersion(code)
         };
@@ -203,6 +217,12 @@ class ModuleLoader {
     /**
      * Выполнение в vm-песочнице (без доступа к require, process, fs напрямую)
      */
+    //
+    // ВАЖНО: node:vm — не граница безопасности. Любой объект хост-реалма,
+    // переданный внутрь (Buffer, Promise, fetch, console...), даёт доступ к
+    // хостовому Function: `Buffer.constructor.constructor('return process')()`.
+    // Песочница защищает от случайных ошибок модуля, а не от злонамеренного
+    // кода — доверие к модулям держится на источнике (реестр) и codeSha256.
     _executeSandboxed(code, name) {
         const sandbox = {
             module: { exports: {} },
@@ -373,7 +393,7 @@ class ModuleLoader {
                     if (!local[name] && meta.url) {
                         console.log(`🆕 Автоустановка нового модуля: ${name}`);
                         try {
-                            await this.installModule(name, meta.url, meta.sha256);
+                            await this.installModule(name, meta.url, meta.sha256, meta.codeSha256);
                             this.loadModule(name);
                         } catch (e) {
                             console.error(`   ❌ Ошибка автоустановки ${name}:`, e.message);
@@ -395,7 +415,7 @@ class ModuleLoader {
             for (const upd of updates) {
                 console.log(`🔄 Обновление модуля: ${upd.name}`);
                 try {
-                    await this.installModule(upd.name, upd.url, upd.sha256);
+                    await this.installModule(upd.name, upd.url, upd.sha256, upd.codeSha256);
                     this.loadModule(upd.name);
                 } catch (e) {
                     console.error(`   ❌ Ошибка обновления ${upd.name}:`, e.message);
