@@ -40,7 +40,24 @@ function createBinariesService(ctx) {
         });
     }
 
-    return { checkFfmpeg, checkYtDlp };
+    // Есть ли в сборке ffmpeg bsf dovi_rpu (FFmpeg >= 7.0, в Jellyfin-сборке есть).
+    // Нужен, чтобы вырезать RPU Dolby Vision и отдать чистый HDR10. Проверяется
+    // один раз: сборка во время работы не меняется.
+    let doviBsfPromise = null;
+    function hasDoviRpuBsf() {
+        if (doviBsfPromise) return doviBsfPromise;
+        doviBsfPromise = new Promise((resolve) => {
+            const bin = fs.existsSync(FFMPEG_PATH) ? FFMPEG_PATH : 'ffmpeg';
+            let out = '';
+            const proc = spawn(bin, ['-hide_banner', '-bsfs']);
+            proc.stdout.on('data', (d) => { out += d; });
+            proc.on('error', () => resolve(false));
+            proc.on('close', () => resolve(/^\s*dovi_rpu\s*$/m.test(out)));
+        });
+        return doviBsfPromise;
+    }
+
+    return { checkFfmpeg, checkYtDlp, hasDoviRpuBsf };
 }
 
 module.exports = { createBinariesService };

@@ -4,15 +4,14 @@ const { spawn } = require('child_process');
 const https = require('https');
 const http = require('http');
 const windowsPause = require('../windows-pause.js');
-const { el } = require('zod/locales');
+const { INPUT_PROTOCOLS, isAllowedInputUrl } = require('../lib/ffprobe.js');
 
 function createHlsService(ctx) {
     const { activeStreams, newStream, operationQueue, config } = ctx;
-    const { ffprobeCache, audioStreamsCache } = ctx;
     const { HLS_DIR } = ctx;
-    const { FFMPEG_PATH, FFPROBE_PATH } = config;
+    const { FFMPEG_PATH } = config;
     const { isWindows } = config;
-    const ffprobePool = ctx.workers.ffprobe;
+    const probes = ctx.services.probe;
 
     // ============ RFC 6381 CODECS ============
     function videoCodecRFC6381(name, profile, level) {
@@ -106,18 +105,67 @@ function createHlsService(ctx) {
         }
         return parseFloat(fr) || 0;
     }
-    function hlsSupplementalCodecs(probe) {
+    /**
+     * Как обойтись с Dolby Vision в конкретном потоке.
+     *
+     * Почему DV раньше не включался на части устройств:
+     *  1. mp4-муксер ffmpeg не пишет dvcC/dvvC без -strict unofficial
+     *     («Not writing 'dvcC'/'dvvC' box. Requires -strict unofficial»).
+     *     Без этого бокса hls.js не видит DV в init.mp4 и создаёт SourceBuffer
+     *     как обычный hvc1 — телевизор включает только HDR10.
+     *  2. По умолчанию ffmpeg ставит тег hev1, hls.js превращает его в dvhe.*,
+     *     а многие устройства умеют только dvh1.
+     *  3. dvh1.08.06/db1p лежал внутри CODECS; бренд через «/» допустим только
+     *     в SUPPLEMENTAL-CODECS.
+     *
+     * kind:
+     *  'none'      — DV нет
+     *  'hybrid'    — P8.x/P10.x с совместимым базовым слоем, DV оставляем
+     *  'p5'        — P5/P10.0: базового HDR10 нет, DV оставляем всегда
+     *  'strip'     — DV вырезаем (клиент не просил, или P7, который браузеры не играют)
+     */
+    function doviPlan(probe, dvRequested, canStrip) {
+        const video = probe?.streams?.find(s => s.codec_type === 'video');
+        const codec = (video?.codec_name || '').toLowerCase();
+        const isHevc = codec === 'hevc';
+        const isAv1 = codec === 'av1';
+        const baseTag = isHevc ? ['-tag:v:0', 'hvc1'] : [];
         const dovi = doviFromProbe(probe);
-        if (!dovi.ok) return '';
-        let brand = '';
-        if (dovi.compat === 1) brand = 'db1p';
-        else if (dovi.compat === 4) brand = 'db4h';
-        else return '';
-        const fourCc = dovi.codec === 'av1' ? 'dav1' : 'dvh1';
-        const prof = dovi.profile.toString().padStart(2, '0');
-        const level = dovi.level.toString().padStart(2, '0');
-        return `${fourCc}.${prof}.${level}/${brand}`;
+
+        if (!dovi.ok || !(isHevc || isAv1)) return { kind: 'none', args: baseTag, dovi };
+
+        if (dovi.compat === 0) {
+            return {
+                kind: 'p5', dovi,
+                args: ['-tag:v:0', isAv1 ? 'dav1' : 'dvh1', '-strict', 'unofficial']
+            };
+        }
+        const hybrid = [1, 2, 4].includes(dovi.compat);
+        if (hybrid && dvRequested) {
+            return { kind: 'hybrid', dovi, args: [...baseTag, '-strict', 'unofficial'] };
+        }
+        // Без -strict unofficial бокс DV всё равно не пишется, но RPU остались
+        // бы в кадрах — часть ТВ на них реагирует. Вырезаем, если умеем.
+        return {
+            kind: 'strip', dovi,
+            args: canStrip ? ['-bsf:v:0', 'dovi_rpu=strip=1', ...baseTag] : baseTag
+        };
     }
+
+    function doviCodecString(dovi) {
+        const fourCc = dovi.codec === 'av1' ? 'dav1' : 'dvh1';
+        const prof = String(dovi.profile).padStart(2, '0');
+        const level = String(dovi.level).padStart(2, '0');
+        return `${fourCc}.${prof}.${level}`;
+    }
+
+    function doviBrand(compat) {
+        if (compat === 1) return 'db1p';
+        if (compat === 2) return 'db2g';
+        if (compat === 4) return 'db4h';
+        return '';
+    }
+
     function doviFromProbe(probe) {
         if (!probe || !probe.streams) return { ok: false };
         for (const s of probe.streams) {
@@ -166,31 +214,22 @@ function createHlsService(ctx) {
     }
 
     // ============ FFPROBE / DURATION / CODEC ============
+    // Все сведения о файле берутся из одной общей пробы (services/probe.js):
+    // раньше здесь была своя проба плюс отдельная проба аудиодорожек, и на
+    // TorrServer каждая стоила секунд.
     function ffprobeJson(inputUrl) {
-        const cacheKey = inputUrl;
-        const cached = ffprobeCache.get(cacheKey);
-        if (cached) return Promise.resolve(cached);
-        return ffprobePool.run({ type: 'probe', inputUrl }).then(result => {
-            if (result.success) {
-                ffprobeCache.set(cacheKey, result.data);
-                return result.data;
-            }
-            return null;
-        }).catch(() => null);
+        return probes.get(inputUrl);
     }
 
     function detectVideoCodec(inputUrl) {
-        return ffprobePool.run({ type: 'probeStreams', inputUrl, streamType: 'v:0' })
-            .then(result => {
-                if (result.success && result.data && result.data.streams && result.data.streams[0]) {
-                    const stream = result.data.streams[0];
-                    return {
-                        codec: stream.codec_name, tag: stream.codec_tag_string,
-                        width: stream.width, height: stream.height, bitrate: stream.bit_rate
-                    };
-                }
-                return { codec: 'h264' };
-            }).catch(() => ({ codec: 'h264' }));
+        return probes.get(inputUrl).then(probe => {
+            const stream = probes.videoStream(probe);
+            if (!stream) return { codec: 'h264' };
+            return {
+                codec: stream.codec_name, tag: stream.codec_tag_string,
+                width: stream.width, height: stream.height, bitrate: stream.bit_rate
+            };
+        }).catch(() => ({ codec: 'h264' }));
     }
 
     function getDurationFromTorrServer(torrServerUrl, hash, fileId) {
@@ -220,23 +259,7 @@ function createHlsService(ctx) {
     }
 
     async function getVideoDuration(inputUrl, torrServerUrl = null, hash = null, fileId = null) {
-        const ffprobeDuration = await new Promise((resolve) => {
-            const bin = fs.existsSync(FFPROBE_PATH) ? FFPROBE_PATH : 'ffprobe';
-            const ffprobe = spawn(bin, ['-v', 'quiet', '-print_format', 'json', '-show_format', '-i', inputUrl]);
-            let output = '';
-            ffprobe.stdout.on('data', d => output += d);
-            ffprobe.on('close', (code) => {
-                if (code === 0 && output) {
-                    try {
-                        const info = JSON.parse(output);
-                        const duration = parseFloat(info.format?.duration);
-                        resolve(isFinite(duration) && duration > 0 ? duration : null);
-                    } catch { resolve(null); }
-                } else resolve(null);
-            });
-            ffprobe.on('error', () => resolve(null));
-            setTimeout(() => { ffprobe.kill('SIGKILL'); resolve(null); }, 10000);
-        });
+        const ffprobeDuration = probes.duration(await probes.get(inputUrl));
         if (ffprobeDuration) return ffprobeDuration;
         if (torrServerUrl && hash && fileId) {
             return await getDurationFromTorrServer(torrServerUrl, hash, fileId);
@@ -246,29 +269,14 @@ function createHlsService(ctx) {
 
     // ============ AUDIO STREAMS ============
     async function getAudioStreamsInfo(inputUrl) {
-        const cacheKey = inputUrl;
-        const cached = audioStreamsCache.get(cacheKey);
-        if (cached) return cached;
-        try {
-            const result = await ffprobePool.run({ type: 'probeStreams', inputUrl, streamType: 'a' });
-            if (!result.success || !result.data) return [];
-            const streams = result.data.streams || [];
-            const audioStreams = streams.map((stream, idx) => ({
-                originalIndex: idx, codec_name: stream.codec_name,
-                channels: stream.channels, channel_layout: stream.channel_layout,
-                sample_rate: stream.sample_rate, bit_rate: stream.bit_rate,
-                language: stream.tags?.language || 'unknown'
-            }));
-            audioStreamsCache.set(cacheKey, audioStreams);
-            return audioStreams;
-        } catch (error) {
-            return [];
-        }
+        return probes.audioStreams(await probes.get(inputUrl));
     }
 
     async function getAudioStreamMapping(inputUrl, audioTrack, multiChannel) {
+        return buildAudioStreamMapping(await getAudioStreamsInfo(inputUrl), audioTrack, multiChannel);
+    }
 
-        const audioStreams = await getAudioStreamsInfo(inputUrl);
+    function buildAudioStreamMapping(audioStreams, audioTrack, multiChannel) {
         const audioIndex = audioTrack !== null ? audioTrack : 0;
 
         if (!multiChannel) {
@@ -335,9 +343,9 @@ function createHlsService(ctx) {
         };
     }
 
-    function getTargetDurationFromPlaylist(playlistPath) {
+    async function getTargetDurationFromPlaylist(playlistPath) {
         try {
-            const content = fs.readFileSync(playlistPath, 'utf8');
+            const content = await fs.promises.readFile(playlistPath, 'utf8');
             const match = content.match(/#EXT-X-TARGETDURATION:(\d+)/);
             if (match) return parseInt(match[1], 10);
         } catch (e) { }
@@ -345,7 +353,7 @@ function createHlsService(ctx) {
     }
 
     // ============ MASTER PLAYLIST ============
-    function buildMasterPlaylist(probe, mediaPlaylistName = 'stream_main.m3u8', audioMode = 'aac', label = 'Default', hasSubtitles = false, dv = false) {
+    function buildMasterPlaylist(probe, mediaPlaylistName = 'stream_main.m3u8', audioMode = 'aac', label = 'Default', hasSubtitles = false, plan = { kind: 'none' }) {
         const lines = ['#EXTM3U', '#EXT-X-VERSION:6', '#EXT-X-INDEPENDENT-SEGMENTS'];
         if (hasSubtitles) {
             lines.push('#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs",NAME="Subtitles",DEFAULT=YES,AUTOSELECT=YES,LANGUAGE="und",URI="stream_main_vtt.m3u8"');
@@ -358,25 +366,33 @@ function createHlsService(ctx) {
             }
         }
         const bwBps = estimateBandwidth(probe);
-        const videoCodecStr = videoStream
+        let videoCodecStr = videoStream
             ? videoCodecRFC6381(videoStream.codec_name, videoStream.profile, videoStream.level) : '';
+        let supplementalCodecs = '';
+        if (plan.kind === 'p5') {
+            // У P5 базового слоя нет: DV-кодек и есть основной
+            videoCodecStr = doviCodecString(plan.dovi);
+        } else if (plan.kind === 'hybrid') {
+            const brand = doviBrand(plan.dovi.compat);
+            supplementalCodecs = brand ? `${doviCodecString(plan.dovi)}/${brand}` : doviCodecString(plan.dovi);
+        }
         let audioCodecStr;
         if (audioMode === 'copy' && audioStream) {
             audioCodecStr = audioCodecRFC6381(audioStream.codec_name, audioStream.profile);
         } else {
             audioCodecStr = 'mp4a.40.2';
         }
-        const supplementalCodecs = hlsSupplementalCodecs(probe);
-        let codecs = dv
-            ? [videoCodecStr, supplementalCodecs, audioCodecStr].filter(Boolean).join(',')
-            : [videoCodecStr, audioCodecStr].filter(Boolean).join(',');
-        const videoRange = videoRangeFromProbe(probe);
+        const codecs = [videoCodecStr, audioCodecStr].filter(Boolean).join(',');
+        let videoRange = videoRangeFromProbe(probe);
+        // P5 часто не несёт color_transfer в заголовке, но это всегда PQ
+        if (plan.kind === 'p5' && videoRange === 'SDR') videoRange = 'PQ';
         const frameRate = frameRateFromProbe(probe);
         const width = videoStream?.width || 1920;
         const height = videoStream?.height || 1080;
         let streamLine = `#EXT-X-STREAM-INF:BANDWIDTH=${bwBps},AVERAGE-BANDWIDTH=${bwBps}`;
         if (videoRange && videoRange !== 'SDR') streamLine += `,VIDEO-RANGE=${videoRange}`;
         if (codecs) streamLine += `,CODECS="${codecs}"`;
+        if (supplementalCodecs) streamLine += `,SUPPLEMENTAL-CODECS="${supplementalCodecs}"`;
         if (width > 0 && height > 0) streamLine += `,RESOLUTION=${width}x${height}`;
         if (frameRate) streamLine += `,FRAME-RATE=${frameRate}`;
         if (hasSubtitles) streamLine += `,SUBTITLES="subs"`;
@@ -411,6 +427,39 @@ function createHlsService(ctx) {
         });
     }
 
+    /** Приостановить ffmpeg (перестать тянуть данные с TorrServer). */
+    async function suspendStream(stream) {
+        if (!stream || !stream.process || stream.isPaused) return;
+        try {
+            if (isWindows && windowsPause) await windowsPause.suspend(stream.process.pid);
+            else stream.process.kill('SIGSTOP');
+            stream.isPaused = true;
+        } catch (e) { /* процесс мог уже умереть */ }
+    }
+
+    /** Вернуть приостановленный ffmpeg к работе. */
+    async function resumeStream(stream) {
+        if (!stream || !stream.process || !stream.isPaused) return;
+        try {
+            if (isWindows && windowsPause) await windowsPause.resume(stream.process.pid);
+            else stream.process.kill('SIGCONT');
+            stream.isPaused = false;
+        } catch (e) { /* процесс мог уже умереть */ }
+    }
+
+    /**
+     * Убрать поколение, которое сменил новый поток. С задержкой: плеер может
+     * дозагружать последние сегменты старого плейлиста.
+     */
+    function retireStream(stream, delayMs = 5000) {
+        if (!stream) return;
+        killFfmpegProcess(stream.process, stream.id).catch(() => { });
+        if (!stream.outputDir) return;
+        setTimeout(() => {
+            fs.rm(stream.outputDir, { recursive: true, force: true }, () => { });
+        }, delayMs).unref?.();
+    }
+
     async function queueOperation(streamId, operation) {
         if (!operationQueue.has(streamId)) {
             operationQueue.set(streamId, Promise.resolve());
@@ -432,7 +481,7 @@ function createHlsService(ctx) {
     }
 
     // ============ CREATE HLS STREAM ============
-    async function createHLSStream(inputUrl, streamId, startTime = null, torrServerUrl = null, audioTrack = null, isSeek = false, multiChannel = false, duration = null, clientId, subTrack = null, masterMeta = null, dv = false) {
+    async function createHLSStream(inputUrl, streamId, startTime = null, torrServerUrl = null, audioTrack = null, isSeek = false, multiChannel = false, duration = null, clientId, subTrack = null, masterMeta = null, dv = false, generation = 0) {
         newStream.set(streamId, true);
 
         // YouTube redirect
@@ -443,24 +492,39 @@ function createHlsService(ctx) {
             return await ctx.services.youtube.createYoutubeHLSStream(inputUrl, streamId, startTime, 'best');
         }
 
-        const outputDir = path.join(HLS_DIR, streamId);
+        if (!isAllowedInputUrl(inputUrl)) {
+            newStream.delete(streamId);
+            throw new Error('Недопустимый протокол входного URL');
+        }
+
+        // Каждый запуск пишет в свою папку-поколение: при перемотке старые
+        // сегменты остаются доступными, пока новый ffmpeg не отдаст первый
+        // сегмент, и плеер не ловит 404 на переключении.
+        const rootDir = path.join(HLS_DIR, streamId);
+        const outputDir = path.join(rootDir, `g${generation}`);
+        const urlPrefix = `/hls/${streamId}/g${generation}`;
         const playlistPath = path.join(outputDir, 'stream_main.m3u8');
         const initPath = path.join(outputDir, 'init.mp4');
         const segmentPath = path.join(outputDir, 'segment%d.mp4');
         let masterContent = masterMeta;
 
-        const audioMappingPromise = getAudioStreamMapping(inputUrl, audioTrack, multiChannel);
-        const probePromise = ffprobeJson(inputUrl).catch(() => null);
+        // Одна проба на запуск: и раскладка дорожек, и master-плейлист
+        const probePromise = probes.get(inputUrl).catch(() => null);
+        const audioMappingPromise = probePromise.then(
+            probe => buildAudioStreamMapping(probes.audioStreams(probe), audioTrack, multiChannel));
         const dirSetupPromise = (async () => {
-            if (isSeek) {
-                await fs.promises.rm(outputDir, { recursive: true, force: true }).catch(() => { });
-            } else {
-                await cleanupStreamDir(streamId, outputDir).catch(() => { });
-            }
+            // Новый поток (не перемотка) начинает с чистой папки потока
+            if (!isSeek) await cleanupStreamDir(streamId, rootDir).catch(() => { });
             await fs.promises.mkdir(outputDir, { recursive: true });
         })();
 
-        const [_, audioMapping, probe] = await Promise.all([dirSetupPromise, audioMappingPromise, probePromise]);
+        const [_, audioMapping, probe, canStripDovi] = await Promise.all([
+            dirSetupPromise, audioMappingPromise, probePromise, ctx.services.binaries.hasDoviRpuBsf()
+        ]);
+        const dvPlan = doviPlan(probe, dv, canStripDovi);
+        if (dvPlan.kind !== 'none') {
+            console.log(`🎬 [${streamId}] Dolby Vision P${dvPlan.dovi.profile}.${dvPlan.dovi.compat} → ${dvPlan.kind}`);
+        }
 
         const adjustedDuration = (duration && startTime) ? Math.max(0, duration - startTime) : duration;
 
@@ -476,13 +540,14 @@ function createHlsService(ctx) {
             '-fflags', '+nobuffer+genpts+discardcorrupt+fastseek',
             '-flags', '+low_delay', '-flush_packets', '1',
             '-reconnect', '1', '-reconnect_streamed', '1', '-reconnect_delay_max', '3',
+            '-protocol_whitelist', INPUT_PROTOCOLS,
             '-i', inputUrl
         );
         ffmpegArgs.push('-map', '0:v:0', '-map', audioMapping.mapArg);
         if (subTrack !== null) ffmpegArgs.push('-map', `0:s:${subTrack}`);
         ffmpegArgs.push(
             '-map_metadata', '-1', '-map_chapters', '-1', '-threads', '0',
-            '-codec:v:0', 'copy', ...audioMapping.codecArgs,
+            '-codec:v:0', 'copy', ...dvPlan.args, ...audioMapping.codecArgs,
             '-max_muxing_queue_size', '1024', '-max_delay', '0'
         );
         if (subTrack !== null) ffmpegArgs.push('-c:s', 'webvtt');
@@ -504,24 +569,39 @@ function createHlsService(ctx) {
         return new Promise((resolve, reject) => {
             const bin = fs.existsSync(FFMPEG_PATH) ? FFMPEG_PATH : 'ffmpeg';
             const ffmpeg = spawn(bin, ffmpegArgs, { cwd: outputDir });
-            let ffmpegError = '';
+            // Неудачный запуск не должен оставлять после себя папку поколения
+            const failed = (err) => {
+                fs.rm(outputDir, { recursive: true, force: true }, () => { });
+                reject(err);
+            };
             let playlistCreated = false;
+            let playlistChecking = false;
+            // Хвост stderr для диагностики. Прежде копился весь вывод за всё
+            // время жизни потока — на многочасовом фильме это мегабайты.
+            let stderrTail = '';
 
             const processTimeout = setTimeout(() => {
                 if (!playlistCreated) {
                     newStream.delete(streamId);
                     ffmpeg.kill('SIGKILL');
-                    reject(new Error('Timeout creating HLS stream'));
+                    console.error(`❌ [${streamId}] ffmpeg не создал плейлист за 30 с:\n${stderrTail}`);
+                    failed(new Error('Timeout creating HLS stream'));
                 }
             }, 30000);
 
+            const SEGMENT_OPEN_RE = /Opening '[^']*segment\d+\.mp4' for writing/g;
+
             ffmpeg.stderr.on('data', async (data) => {
                 const output = data.toString();
-                // Отслеживание сегментов и управление буфером
-                if (output.includes('Opening') && output.includes('.mp4')) {
+                stderrTail = (stderrTail + output).slice(-4000);
+
+                // Отслеживание сегментов и управление буфером. В одном чанке
+                // бывает несколько строк Opening — считаем все.
+                const opened = output.match(SEGMENT_OPEN_RE);
+                if (opened) {
                     const stream = activeStreams.get(streamId);
                     if (stream) {
-                        stream.segmentCount = (stream.segmentCount || 0) + 1;
+                        stream.segmentCount = (stream.segmentCount || 0) + opened.length;
                         stream.lastActivity = Date.now();
                         if (stream.segmentCount >= (stream.maxSegments || 30) && !stream.isPaused) {
                             try {
@@ -535,16 +615,17 @@ function createHlsService(ctx) {
                         }
                     }
                 }
-                const nonFatalErrors = ['End of file', 'Read error', 'Input/output error', 'end of file', 'Broken pipe', 'Connection reset', 'Not a valid DCA frame', 'DSYNC check failed'];
-                if (nonFatalErrors.some(err => output.includes(err))) return;
-                ffmpegError += output;
 
-                if (!playlistCreated && fs.existsSync(playlistPath)) {
+                if (playlistCreated || playlistChecking) return;
+                playlistChecking = true;
+                const exists = await fs.promises.access(playlistPath).then(() => true, () => false);
+                playlistChecking = false;
+                if (exists && !playlistCreated) {
                     playlistCreated = true;
                     newStream.delete(streamId);
                     clearTimeout(processTimeout);
 
-                    const targetDuration = getTargetDurationFromPlaylist(playlistPath);
+                    const targetDuration = await getTargetDurationFromPlaylist(playlistPath);
                     const BUFFER_TOTAL = 100, BUFFER_PLAYER = 50;
                     const maxSegments = Math.ceil(BUFFER_TOTAL / targetDuration);
                     const minSegments = Math.ceil(BUFFER_PLAYER / targetDuration);
@@ -556,7 +637,7 @@ function createHlsService(ctx) {
                         const h = probe?.streams?.find(s => s.codec_type === 'video')?.height || 0;
                         const label = h >= 2160 ? '4K UHD' : h >= 1080 ? 'Full HD' : h >= 720 ? 'HD' : h >= 480 ? 'SD' : 'Default';
                         if (!masterContent) {
-                            masterContent = buildMasterPlaylist(probe, 'stream_main.m3u8', audioMode, label, subTrack !== null, dv);
+                            masterContent = buildMasterPlaylist(probe, 'stream_main.m3u8', audioMode, label, subTrack !== null, dvPlan);
                         }
                         await fs.promises.writeFile(masterPlaylistPath, masterContent);
                     } catch (e) {
@@ -567,13 +648,14 @@ function createHlsService(ctx) {
                     }
 
                     const streamInfo = {
-                        id: streamId, process: ffmpeg, url: inputUrl, outputDir, playlistPath,
+                        id: streamId, process: ffmpeg, url: inputUrl, outputDir, rootDir,
+                        generation, urlPrefix, playlistPath,
                         masterPlaylistPath, initPath, startTime: Date.now(), lastActivity: Date.now(),
                         clients: new Set(), clientId, duration: adjustedDuration, originalDuration: duration,
                         seekOffset: startTime || 0, audioTrack: audioMapping.selectedTrack,
                         multiChannel, isPaused: false, clearPaused: false, timeout: null,
                         segmentCount: 0, targetDuration, maxSegments, minSegments,
-                        isBufferFull: false, masterMeta: masterContent,
+                        isBufferFull: false, masterMeta: masterContent, dv: !!dv,
                         videoInfo: probe ? {
                             width: probe.streams?.find(s => s.codec_type === 'video')?.width,
                             height: probe.streams?.find(s => s.codec_type === 'video')?.height,
@@ -583,22 +665,30 @@ function createHlsService(ctx) {
                     };
                     activeStreams.set(streamId, streamInfo);
                     resolve({
-                        success: true, streamId,
-                        playlistUrl: `/hls/${streamId}/master.m3u8`,
-                        mediaPlaylistUrl: `/hls/${streamId}/stream_main.m3u8`,
+                        success: true, streamId, generation,
+                        playlistUrl: `${urlPrefix}/master.m3u8`,
+                        mediaPlaylistUrl: `${urlPrefix}/stream_main.m3u8`,
                         type: 'hls', duration: adjustedDuration, originalDuration: duration,
                         seekOffset: startTime || 0, audioTrack: audioMapping.selectedTrack, multiChannel
                     });
                 }
             });
 
-            ffmpeg.on('close', () => { newStream.delete(streamId); });
+            ffmpeg.on('close', (code) => {
+                newStream.delete(streamId);
+                // ffmpeg упал до плейлиста — не ждём 30-секундный таймаут
+                if (!playlistCreated) {
+                    clearTimeout(processTimeout);
+                    console.error(`❌ [${streamId}] ffmpeg завершился (код ${code}) до создания плейлиста:\n${stderrTail}`);
+                    failed(new Error(`ffmpeg завершился с кодом ${code}`));
+                }
+            });
             ffmpeg.on('error', (err) => {
                 newStream.delete(streamId);
                 clearTimeout(processTimeout);
                 const currentStream = activeStreams.get(streamId);
                 if (currentStream && currentStream.process === ffmpeg) activeStreams.delete(streamId);
-                if (!playlistCreated) reject(err);
+                if (!playlistCreated) failed(err);
             });
         });
     }
@@ -610,39 +700,36 @@ function createHlsService(ctx) {
             const lastActivity = stream.lastActivity || stream.startTime;
             if (now - lastActivity > 40 * 1000) {
                 if (stream.process) killFfmpegProcess(stream.process, streamId);
-                if (stream.outputDir) {
-                    fs.rm(stream.outputDir, { recursive: true, force: true }, () => { });
-                }
+                const dir = stream.rootDir || stream.outputDir;
+                if (dir) fs.rm(dir, { recursive: true, force: true }, () => { });
                 activeStreams.delete(streamId);
             }
         }
     }, 30000);
 
-    const cleanupOrphanInterval = setInterval(() => {
-        if (!fs.existsSync(HLS_DIR)) return;
+    const cleanupOrphanInterval = setInterval(async () => {
         const now = Date.now();
-        fs.readdir(HLS_DIR, (err, files) => {
-            if (err) return;
-            files.forEach(file => {
-                const filePath = path.join(HLS_DIR, file);
-                try {
-                    const stat = fs.statSync(filePath);
-                    if (!stat.isDirectory()) return;
-                    const stream = activeStreams.get(file);
-                    const isCreating = newStream.has(file);
-                    if (!stream && !isCreating) {
-                        fs.rm(filePath, { recursive: true, force: true }, () => { });
-                    } else if (stream) {
-                        const lastActivity = stream.lastActivity || stream.startTime;
-                        if (now - lastActivity > 40 * 1000) {
-                            if (stream.process) killFfmpegProcess(stream.process, file);
-                            activeStreams.delete(file);
-                            fs.rm(filePath, { recursive: true, force: true }, () => { });
-                        }
-                    }
-                } catch (e) { }
-            });
-        });
+        let entries;
+        try {
+            entries = await fs.promises.readdir(HLS_DIR, { withFileTypes: true });
+        } catch (e) { return; }
+        for (const entry of entries) {
+            if (!entry.isDirectory()) continue;
+            const file = entry.name;
+            const filePath = path.join(HLS_DIR, file);
+            const stream = activeStreams.get(file);
+            const isCreating = newStream.has(file);
+            if (!stream && !isCreating) {
+                fs.rm(filePath, { recursive: true, force: true }, () => { });
+            } else if (stream) {
+                const lastActivity = stream.lastActivity || stream.startTime;
+                if (now - lastActivity > 40 * 1000) {
+                    if (stream.process) killFfmpegProcess(stream.process, file);
+                    activeStreams.delete(file);
+                    fs.rm(filePath, { recursive: true, force: true }, () => { });
+                }
+            }
+        }
     }, 30000);
 
     return {
@@ -651,11 +738,20 @@ function createHlsService(ctx) {
         killFfmpegProcess,
         cleanupStreamDir,
         detectVideoCodec,
+        suspendStream,
+        resumeStream,
+        retireStream,
         getVideoDuration,
         getDurationFromTorrServer,
+        // Чистые функции — наружу для диагностики и проверок
+        doviPlan,
+        buildMasterPlaylist,
         stop() {
             clearInterval(cleanupActiveInterval);
             clearInterval(cleanupOrphanInterval);
+            for (const stream of activeStreams.values()) {
+                try { stream.process?.kill('SIGKILL'); } catch (e) { }
+            }
         }
     };
 }

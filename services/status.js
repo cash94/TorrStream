@@ -4,7 +4,7 @@ const path = require('path');
 
 function createStatusService(ctx) {
     const { config, formatBytes, activeStreams } = ctx;
-    const { CATALOG_DIR, CACHE_DIR } = config;
+    const { CACHE_DIR } = config;
     // HLS_DIR в config отсутствует: он зависит от RAM-диска, вычисляется в
     // server.js и присваивается в ctx уже после createContext. Прежний код
     // забирал его из config и всегда получал undefined, из-за чего раздел hls
@@ -104,7 +104,6 @@ function createStatusService(ctx) {
     }
 
     async function getDirectorySize(dirPath) {
-        if (!fs.existsSync(dirPath)) return 0;
         try {
             const files = await fs.promises.readdir(dirPath, { withFileTypes: true });
             const fileStats = [];
@@ -149,7 +148,6 @@ function createStatusService(ctx) {
     async function updateStorageStatsInBackground() {
         try {
             async function getStats(dirPath) {
-                if (!fs.existsSync(dirPath)) return { size: 0, count: 0 };
                 try {
                     const files = await fs.promises.readdir(dirPath, { withFileTypes: true });
                     let size = 0;
@@ -172,9 +170,16 @@ function createStatusService(ctx) {
                 }
             }
 
-            const [catalog, hls, cache] = await Promise.all([
-                getStats(CATALOG_DIR), getStats(ctx.HLS_DIR), getStats(CACHE_DIR)
+            const [hls, cache] = await Promise.all([
+                getStats(ctx.HLS_DIR), getStats(CACHE_DIR)
             ]);
+            // Каталоги теперь в БД: размер и число — по данным сервиса
+            const catalog = { size: 0, count: 0 };
+            for (const info of Object.values(ctx.services.catalogs?.getInfo() || {})) {
+                if (!info.exists) continue;
+                catalog.size += info.size;
+                catalog.count++;
+            }
 
             const dbSize = ctx.db.fileSize();
             const stats = {
@@ -187,7 +192,8 @@ function createStatusService(ctx) {
             }
             stats.database = { size: dbSize, sizeFormatted: formatBytes(dbSize) };
 
-            const totalSize = catalog.size + hls.size + cache.size + dbSize;
+            // catalog.size уже входит в dbSize
+            const totalSize = hls.size + cache.size + dbSize;
             stats.total = { size: totalSize, sizeFormatted: formatBytes(totalSize) };
 
             storageStatsCache = stats;

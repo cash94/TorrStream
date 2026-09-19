@@ -1,19 +1,15 @@
 const fs = require('fs');
 const path = require('path');
-const https = require('https');
-const http = require('http');
-const { exec } = require('child_process');
-const AdmZip = require('adm-zip');
-const { importDirectory } = require('../lib/import-json.js');
+const { Readable, Transform } = require('stream');
+const { pipeline } = require('stream/promises');
 
-const TMDB_API_KEY = '064ea5b59beec7eccb3fe99059d58a50';
+const TMDB_API_KEY = process.env.TMDB_API_KEY || '064ea5b59beec7eccb3fe99059d58a50';
 const TMDB_BASIC_URL = 'https://cash94.github.io/msx/cache/tmdbCache.json';
 const TMDB_DETAILS_URL = 'http://vidaa.hnar.online/cachedetails.json';
 
 function createTmdbService(ctx) {
-    const { tmdbCache, tmdbDetailCache, config, repos, db } = ctx;
+    const { tmdbCache, tmdbDetailCache, config, repos } = ctx;
     const { APP_DIR } = config;
-    const { isWindows } = config;
 
     // ---- Форматирование элемента TMDB (извлечено из роута /api/tmdb/item) ----
     function formatTmdbItem(data, type, id) {
@@ -60,13 +56,11 @@ function createTmdbService(ctx) {
     function getFromCache(mediaType, id) {
         const key = `${mediaType}_${id}`;
         if (tmdbCache.has(key)) {
-            console.log(`📦 Используем кэш из RAM для TMDB: ${mediaType}/${id}`);
             return tmdbCache.get(key);
         }
         try {
             const data = repos.tmdbBasic.get(mediaType, id);
             if (data) {
-                console.log(`📦 Используем кэш из БД для TMDB: ${mediaType}/${id}`);
                 tmdbCache.set(key, data);
                 return data;
             }
@@ -85,13 +79,11 @@ function createTmdbService(ctx) {
     function getDetailPayload(mediaType, id) {
         const key = `${mediaType}_${id}`;
         if (tmdbDetailCache.has(key)) {
-            console.log(`📦 Используем детали из RAM для TMDB: ${mediaType}/${id}`);
             return tmdbDetailCache.get(key);
         }
         try {
             const payload = repos.tmdbDetails.getRaw(mediaType, id);
             if (payload !== null) {
-                console.log(`📦 Используем детали из БД для TMDB: ${mediaType}/${id}`);
                 tmdbDetailCache.set(key, payload);
                 return payload;
             }
@@ -119,95 +111,120 @@ function createTmdbService(ctx) {
         tmdbDetailCache.set(key, payload);
         try {
             repos.tmdbDetails.set(mediaType, id, payload);
-            console.log(`💾 Сохранено в кэш деталей (RAM + БД): ${mediaType}/${id}`);
         } catch (e) {
             console.error(`Ошибка сохранения кэша деталей TMDB ${key}:`, e.message);
         }
     }
 
-    // ---- Распаковка ZIP ----
-    function extractZipAsync(zipPath, extractTo) {
-        return new Promise((resolve, reject) => {
-            let command;
-            if (isWindows) {
-                command = `tar -xf "${zipPath}" -C "${extractTo}"`;
-            } else {
-                command = `unzip -o "${zipPath}" -d "${extractTo}"`;
-            }
-            exec(command, { timeout: 60000 }, (error) => {
-                if (error) {
-                    console.warn('⚠️ Системная утилита не найдена, используем AdmZip...');
-                    try {
-                        const zip = new AdmZip(zipPath);
-                        zip.extractAllTo(extractTo, true);
-                        resolve();
-                    } catch (e) {
-                        reject(new Error(`Ошибка распаковки: ${e.message}`));
-                    }
-                    return;
-                }
-                resolve();
-            });
-        });
-    }
+    // ---- Загрузка и импорт архивов ----
+
+    // Принудительное обновление архивов при старте: TMDB_CACHE_REFRESH=1
+    const FORCE_REFRESH_ON_START = process.env.TMDB_CACHE_REFRESH === '1';
+    // Таймаут ПРОСТОЯ, а не общий: архив деталей ~37 МБ, и на медленном
+    // канале честная загрузка идёт дольше любого разумного общего лимита
+    const ARCHIVE_IDLE_TIMEOUT_MS = 60 * 1000;
 
     /**
-     * Скачивает архив, распаковывает во временный каталог, импортирует в БД и
-     * временный каталог удаляет. Раньше распаковка шла прямо в рабочий
-     * каталог кэша и оставляла там тысячи файлов.
+     * Скачивает архив (условным запросом по ETag/Last-Modified) и импортирует
+     * его в БД в отдельном потоке (workers/tmdb-import.js).
+     *
+     * Прежде это происходило при КАЖДОМ старте сервера: полная загрузка,
+     * распаковка тысяч файлов на диск и синхронный импорт в основном потоке.
      */
-    function downloadAndImport(url, tempName, importerName, label) {
+    async function downloadAndImport(url, tempName, importerName, label, { force = FORCE_REFRESH_ON_START } = {}) {
+        const metaKey = `archive:${tempName}`;
+        const state = JSON.parse(repos.meta.get(metaKey) || '{}');
+        const hasRows = importerName === 'tmdbCache'
+            ? ctx.db.tableCount('tmdb_basic') > 0
+            : ctx.db.tableCount('tmdb_details') > 0;
+
+        // Кэш уже в БД — архив не качаем вовсе. Недостающие записи TMDB
+        // догружаются по одной при обращении (/api/tmdb/item, /details),
+        // а полное обновление — только принудительно (force /
+        // TMDB_CACHE_REFRESH=1 / POST /api/tmdb/cache/refresh).
+        if (hasRows && !force) {
+            console.log(`⏭️  ${label}: уже есть в БД, загрузка пропущена`);
+            return { success: true, skipped: true };
+        }
+
+        const headers = {};
+        if (hasRows && state.etag) headers['If-None-Match'] = state.etag;
+        if (hasRows && state.lastModified) headers['If-Modified-Since'] = state.lastModified;
+
+        console.log(`📥 Проверка ZIP-архива ${label}...`);
+        const controller = new AbortController();
+        let idleTimer = null;
+        const armIdle = () => {
+            clearTimeout(idleTimer);
+            idleTimer = setTimeout(() => controller.abort(new Error('Таймаут загрузки (нет данных 60 с)')), ARCHIVE_IDLE_TIMEOUT_MS);
+        };
+        armIdle();
+        let response;
+        try {
+            response = await fetch(url, { headers, signal: controller.signal });
+        } catch (e) {
+            clearTimeout(idleTimer);
+            throw e;
+        }
+        if (response.status === 304 || !response.ok) clearTimeout(idleTimer);
+        if (response.status === 304) {
+            repos.meta.set(metaKey, JSON.stringify({ ...state, checkedAt: Date.now() }));
+            console.log(`✅ ${label}: без изменений`);
+            return { success: true, notModified: true };
+        }
+        if (!response.ok) throw new Error(`Ошибка HTTP ${response.status}`);
+
         const tempZip = path.join(APP_DIR, `${tempName}.zip`);
-        const tempDir = path.join(APP_DIR, `${tempName}.unpack`);
-
-        console.log(`📥 Скачивание ZIP-архива ${label}...`);
-        return new Promise((resolve, reject) => {
-            const protocol = url.startsWith('https') ? https : http;
-            const req = protocol.get(url, (res) => {
-                if (res.statusCode !== 200) {
-                    reject(new Error(`Ошибка HTTP ${res.statusCode}`));
-                    return;
-                }
-                const fileStream = fs.createWriteStream(tempZip);
-                res.pipe(fileStream);
-                fileStream.on('finish', async () => {
-                    fileStream.close();
-                    console.log(`📦 Распаковка ZIP ${label}...`);
-                    try {
-                        fs.rmSync(tempDir, { recursive: true, force: true });
-                        fs.mkdirSync(tempDir, { recursive: true });
-                        await extractZipAsync(tempZip, tempDir);
-                        try { fs.unlinkSync(tempZip); } catch (e) { }
-
-                        const result = importDirectory(db, importerName, tempDir);
-                        // При неуспехе каталог остаётся — убираем его сами,
-                        // это временная распаковка, а не рабочие данные.
-                        fs.rmSync(tempDir, { recursive: true, force: true });
-
-                        if (!result.ok) {
-                            reject(new Error(`Импорт ${label} не сошёлся: ${result.applied}/${result.planned} строк, ошибок ${result.failed}`));
-                            return;
-                        }
-                        console.log(`✅ ${label}: в БД записано ${result.applied} записей`);
-                        resolve({ success: true, rows: result.applied });
-                    } catch (err) {
-                        fs.rmSync(tempDir, { recursive: true, force: true });
-                        reject(new Error(`Ошибка распаковки: ${err.message}`));
-                    }
-                });
-                fileStream.on('error', reject);
+        try {
+            const idleWatch = new Transform({
+                transform(chunk, enc, cb) { armIdle(); cb(null, chunk); }
             });
-            req.on('error', reject);
-            req.setTimeout(60000, () => { req.destroy(); reject(new Error('Таймаут загрузки')); });
-        });
+            try {
+                await pipeline(Readable.fromWeb(response.body), idleWatch, fs.createWriteStream(tempZip));
+            } finally {
+                clearTimeout(idleTimer);
+            }
+            console.log(`📦 Импорт ${label} в фоновом потоке...`);
+            const result = await ctx.workers.tmdbImport.run({ type: 'importZip', importer: importerName, zipPath: tempZip });
+            if (!result.ok) {
+                throw new Error(`Импорт ${label} не сошёлся: ${result.applied}/${result.planned} строк, ошибок ${result.failed}`);
+            }
+            // Записи в LRU могли устареть после импорта
+            if (importerName === 'tmdbCache') tmdbCache.clear(); else tmdbDetailCache.clear();
+            repos.meta.set(metaKey, JSON.stringify({
+                etag: response.headers.get('etag'),
+                lastModified: response.headers.get('last-modified'),
+                checkedAt: Date.now()
+            }));
+            console.log(`✅ ${label}: в БД записано ${result.applied} записей за ${result.ms} мс${result.failed ? `, не разобрано ${result.failed}` : ''}`);
+            return { success: true, rows: result.applied };
+        } finally {
+            fs.promises.unlink(tempZip).catch(() => { });
+        }
     }
 
-    async function downloadAndExtractCache() {
-        return downloadAndImport(TMDB_BASIC_URL, 'tmdbCache', 'tmdbCache', 'TMDB кэша');
+    // Остатки прерванной загрузки (сервер остановили посреди скачивания) и
+    // каталоги распаковки прежних версий
+    for (const name of ['tmdbCache', 'tmdbCacheDetails']) {
+        fs.promises.unlink(path.join(APP_DIR, `${name}.zip`)).catch(() => { });
+        fs.promises.rm(path.join(APP_DIR, `${name}.unpack`), { recursive: true, force: true }).catch(() => { });
     }
 
-    async function downloadAndExtractCacheDetails() {
-        return downloadAndImport(TMDB_DETAILS_URL, 'tmdbCacheDetails', 'tmdbCacheDetails', 'TMDB кэша деталей');
+    // Не запускаем второй импорт того же архива, пока идёт первый
+    const archiveRuns = new Map();
+    function runArchive(key, fn) {
+        if (!archiveRuns.has(key)) {
+            archiveRuns.set(key, fn().finally(() => archiveRuns.delete(key)));
+        }
+        return archiveRuns.get(key);
+    }
+
+    async function downloadAndExtractCache(options) {
+        return runArchive('basic', () => downloadAndImport(TMDB_BASIC_URL, 'tmdbCache', 'tmdbCache', 'TMDB кэша', options));
+    }
+
+    async function downloadAndExtractCacheDetails(options) {
+        return runArchive('details', () => downloadAndImport(TMDB_DETAILS_URL, 'tmdbCacheDetails', 'tmdbCacheDetails', 'TMDB кэша деталей', options));
     }
 
     // ---- Кэширование TMDB данных для каталога ----

@@ -9,62 +9,58 @@ function createFileInfoService(ctx) {
         repos.fileInfo.set(hash, fileId, data);
     }
 
+    // Имя сохранено ради совместимости: воркера здесь больше нет. Проба общая
+    // (services/probe.js), поэтому запуск потока сразу после /api/file/info
+    // второй раз файл по сети не читает.
     async function getFileInfoViaWorker(fileUrl) {
-        return new Promise((resolve, reject) => {
-            ctx.workers.ffprobe.run({
-                type: 'probe',
-                inputUrl: fileUrl
-            }).then(result => {
-                if (!result || !result.success) {
-                    reject(new Error('FFprobe не смог проанализировать файл'));
-                    return;
-                }
-                try {
-                    const info = result.data;
-                    const format = info.format || {};
-                    const streams = info.streams || [];
-                    const videoStream = streams.find(s => s.codec_type === 'video');
-                    const audioStreams = streams.filter(s => s.codec_type === 'audio').map((stream, index) => ({
-                        index: index,
-                        codec: stream.codec_name,
-                        language: stream.tags?.language || 'unknown',
-                        title: stream.tags?.title || `Дорожка ${index + 1}`,
-                        channels: stream.channels,
-                        sample_rate: stream.sample_rate,
-                        bit_rate: stream.bit_rate,
-                        default: stream.disposition?.default === 1
-                    }));
-                    const subtitleStreams = streams.filter(s => s.codec_type === 'subtitle').map((stream, index) => ({
-                        index: index,
-                        codec: stream.codec_name,
-                        language: stream.tags?.language || 'unknown',
-                        title: stream.tags?.title || `Субтитры ${index + 1}`,
-                        default: stream.disposition?.default === 1,
-                        forced: stream.disposition?.forced === 1,
-                        format: stream.codec_name
-                    }));
-                    const responseData = {
-                        success: true,
-                        duration: parseFloat(format.duration) || 0,
-                        bit_rate: parseInt(format.bit_rate) || 0,
-                        size: parseInt(format.size) || 0,
-                        video: videoStream ? {
-                            codec: videoStream.codec_name,
-                            width: videoStream.width,
-                            height: videoStream.height,
-                            bit_rate: parseInt(videoStream.bit_rate) || 0
-                        } : null,
-                        audio: audioStreams,
-                        subtitles: subtitleStreams
-                    };
-                    resolve(responseData);
-                } catch (e) {
-                    reject(new Error('Ошибка обработки данных ffprobe: ' + e.message));
-                }
-            }).catch(err => {
-                reject(err);
-            });
-        });
+        const info = await ctx.services.probe.get(fileUrl);
+        if (!info) throw new Error('FFprobe не смог проанализировать файл');
+        const format = info.format || {};
+        const streams = info.streams || [];
+        const videoStream = streams.find(s => s.codec_type === 'video');
+        const audioStreams = streams.filter(s => s.codec_type === 'audio').map((stream, index) => ({
+            index: index,
+            codec: stream.codec_name,
+            language: stream.tags?.language || 'unknown',
+            title: stream.tags?.title || `Дорожка ${index + 1}`,
+            channels: stream.channels,
+            sample_rate: stream.sample_rate,
+            bit_rate: stream.bit_rate,
+            default: stream.disposition?.default === 1
+        }));
+        const subtitleStreams = streams.filter(s => s.codec_type === 'subtitle').map((stream, index) => ({
+            index: index,
+            codec: stream.codec_name,
+            language: stream.tags?.language || 'unknown',
+            title: stream.tags?.title || `Субтитры ${index + 1}`,
+            default: stream.disposition?.default === 1,
+            forced: stream.disposition?.forced === 1,
+            format: stream.codec_name
+        }));
+        // Конфигурация Dolby Vision (если есть): клиенту пригодится, чтобы
+        // показать значок и решить, просить ли dv=true
+        const doviSide = videoStream?.side_data_list?.find(sd =>
+            (sd.side_data_type || '').toUpperCase().includes('DOVI'));
+        return {
+            success: true,
+            duration: parseFloat(format.duration) || 0,
+            bit_rate: parseInt(format.bit_rate) || 0,
+            size: parseInt(format.size) || 0,
+            video: videoStream ? {
+                codec: videoStream.codec_name,
+                width: videoStream.width,
+                height: videoStream.height,
+                bit_rate: parseInt(videoStream.bit_rate) || 0,
+                color_transfer: videoStream.color_transfer || null,
+                dovi: doviSide ? {
+                    profile: Number(doviSide.dv_profile) || 0,
+                    level: Number(doviSide.dv_level) || 0,
+                    compat: Number(doviSide.dv_bl_signal_compatibility_id) || 0
+                } : null
+            } : null,
+            audio: audioStreams,
+            subtitles: subtitleStreams
+        };
     }
 
     return { getFromCache, saveToCache, getFileInfoViaWorker };
