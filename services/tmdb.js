@@ -2,14 +2,17 @@ const fs = require('fs');
 const path = require('path');
 const { Readable, Transform } = require('stream');
 const { pipeline } = require('stream/promises');
+const { DEFAULTS: API_PROXY_DEFAULTS } = require('./api-proxy.js');
 
-const TMDB_API_KEY = process.env.TMDB_API_KEY || '064ea5b59beec7eccb3fe99059d58a50';
 const TMDB_BASIC_URL = 'https://cash94.github.io/msx/cache/tmdbCache.json';
-const TMDB_DETAILS_URL = 'http://vidaa.hnar.online/cachedetails.json';
+// Зеркало TMDB API, ключ к нему и адрес архива деталей приходят из
+// apiproxy.json (services/api-proxy.js) и читаются в момент запроса, а не при
+// создании сервиса: конфиг догружается уже после него.
 
 function createTmdbService(ctx) {
     const { tmdbCache, tmdbDetailCache, config, repos } = ctx;
     const { APP_DIR } = config;
+    const apiProxy = ctx.services.apiProxy;
 
     // ---- Форматирование элемента TMDB (извлечено из роута /api/tmdb/item) ----
     function formatTmdbItem(data, type, id) {
@@ -147,9 +150,16 @@ function createTmdbService(ctx) {
             return { success: true, skipped: true };
         }
 
+        // ETag и Last-Modified принадлежат тому хосту, который их выдал. После
+        // смены зеркала в apiproxy.json слать их новому нельзя: If-Modified-Since
+        // с датой старого архива легко даёт 304, и данные нового зеркала не
+        // скачались бы никогда. Состояния прежних версий адреса не хранили —
+        // они относятся к адресу по умолчанию.
+        const previousUrl = state.url || (importerName === 'tmdbCache' ? TMDB_BASIC_URL : API_PROXY_DEFAULTS.tmdbDetails[0]);
+        const sameSource = previousUrl === url;
         const headers = {};
-        if (hasRows && state.etag) headers['If-None-Match'] = state.etag;
-        if (hasRows && state.lastModified) headers['If-Modified-Since'] = state.lastModified;
+        if (hasRows && sameSource && state.etag) headers['If-None-Match'] = state.etag;
+        if (hasRows && sameSource && state.lastModified) headers['If-Modified-Since'] = state.lastModified;
 
         console.log(`📥 Проверка ZIP-архива ${label}...`);
         const controller = new AbortController();
@@ -192,6 +202,7 @@ function createTmdbService(ctx) {
             // Записи в LRU могли устареть после импорта
             if (importerName === 'tmdbCache') tmdbCache.clear(); else tmdbDetailCache.clear();
             repos.meta.set(metaKey, JSON.stringify({
+                url,
                 etag: response.headers.get('etag'),
                 lastModified: response.headers.get('last-modified'),
                 checkedAt: Date.now()
@@ -224,7 +235,24 @@ function createTmdbService(ctx) {
     }
 
     async function downloadAndExtractCacheDetails(options) {
-        return runArchive('details', () => downloadAndImport(TMDB_DETAILS_URL, 'tmdbCacheDetails', 'tmdbCacheDetails', 'TMDB кэша деталей', options));
+        // Адреса архива по порядку: следующий — только если предыдущий не
+        // отдал. Балансировать 37-мегабайтный архив смысла нет, а качать его
+        // с нескольких зеркал сразу — тем более.
+        return runArchive('details', async () => {
+            const urls = apiProxy.tmdbDetailsUrls();
+            let lastError = null;
+            for (let i = 0; i < urls.length; i++) {
+                try {
+                    return await downloadAndImport(urls[i], 'tmdbCacheDetails', 'tmdbCacheDetails', 'TMDB кэша деталей', options);
+                } catch (e) {
+                    lastError = e;
+                    if (i < urls.length - 1) {
+                        console.warn(`⚠️ Архив деталей ${urls[i]}: ${e.message} — пробуем следующий адрес`);
+                    }
+                }
+            }
+            throw lastError;
+        });
     }
 
     // ---- Кэширование TMDB данных для каталога ----
@@ -255,8 +283,9 @@ function createTmdbService(ctx) {
             const batch = toCache.slice(i, i + BATCH_SIZE);
             const results = await Promise.allSettled(batch.map(async (item) => {
                 const mediaType = item.media_type || defaultType;
-                const url = `http://tsapi.hnar.online/${mediaType === 'tv' ? 'tv' : 'movie'}/${item.id}?api_key=${TMDB_API_KEY}&language=ru-RU`;
-                const response = await fetch(url);
+                // Через зеркала: в balance эта пачка сама разойдётся между ними,
+                // а прежний голый fetch к тому же был без таймаута
+                const response = await apiProxy.tmdbGet(`${mediaType === 'tv' ? 'tv' : 'movie'}/${item.id}?language=ru-RU`);
                 if (!response.ok) throw new Error(`HTTP ${response.status}`);
                 const data = await response.json();
                 const formattedItem = formatTmdbItem(data, mediaType, item.id);
@@ -273,7 +302,9 @@ function createTmdbService(ctx) {
     }
 
     return {
-        TMDB_API_KEY,
+        // Геттер, а не значение: routes/tmdb.js читает tmdb.TMDB_API_KEY на
+        // каждом запросе, и так получает ключ уже из загруженного конфига
+        get TMDB_API_KEY() { return apiProxy.tmdbApiKey(); },
         formatTmdbItem,
         getFromCache,
         getDetailPayload,

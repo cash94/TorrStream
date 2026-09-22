@@ -49,6 +49,7 @@ const { createSyncRoutes } = require('./routes/sync.js');
 const { createTrafficService } = require('./services/traffic.js');
 const { createTrafficTracker } = require('./middleware/traffic-tracker.js');
 const { createTrafficRoutes } = require('./routes/traffic.js');
+const { createApiProxyService } = require('./services/api-proxy.js');
 const { createTmdbService } = require('./services/tmdb.js');
 const { createCatalogsService } = require('./services/catalogs.js');
 const { createCatalogsRoutes } = require('./routes/catalogs.js');
@@ -58,6 +59,7 @@ const { createStatusService } = require('./services/status.js');
 const { createStatusRoutes } = require('./routes/status.js');
 const { createFileInfoService } = require('./services/file-info.js');
 const { createFileInfoRoutes } = require('./routes/file-info.js');
+const { createApiProxyRoutes } = require('./routes/api-proxy.js');
 const { createSpeedtestRoutes } = require('./routes/speedtest.js');
 const { createProxyRoutes } = require('./routes/proxy.js');
 const { resolvePublicDir } = require('./lib/public-dir.js');
@@ -188,6 +190,8 @@ ctx.services.timecodes = createTimecodesService(ctx);
 ctx.services.mediaPrefs = createMediaPrefsService(ctx);
 ctx.services.sync = createSyncService(ctx);
 ctx.services.traffic = createTrafficService(ctx);
+// Адреса зеркал TMDB (apiproxy.json) — раньше tmdb, который их читает
+ctx.services.apiProxy = createApiProxyService(ctx);
 ctx.services.tmdb = createTmdbService(ctx);
 ctx.services.catalogs = createCatalogsService(ctx);
 ctx.services.binaries = createBinariesService(ctx);
@@ -239,6 +243,7 @@ app.use('/api', createCatalogsRoutes(ctx));
 app.use('/api', createTmdbRoutes(ctx));
 app.use(createStatusRoutes(ctx));
 app.use('/api', createFileInfoRoutes(ctx));
+app.use('/api', createApiProxyRoutes(ctx));
 app.use('/api/speedtest', createSpeedtestRoutes(ctx));
 app.use(createMsxRoutes(ctx));
 app.use(createProxyRoutes(ctx));
@@ -357,6 +362,12 @@ async function startServer() {
     console.error('❌ Миграция JSON → SQLite не удалась:', e.message);
   }
 
+  // Конфиг зеркал качается параллельно с проверкой ffmpeg/yt-dlp, а ждём его
+  // только перед catalogs.initialize(): тот может сразу пойти за архивом
+  // деталей TMDB, и адрес архива к этому моменту должен быть уже из конфига.
+  // load() не бросает и ограничен 5 с — старт он не сорвёт.
+  const apiProxyReady = ctx.services.apiProxy.load();
+
   console.log('🔍 Проверка FFmpeg...');
   const ffmpegAvailable = await ctx.services.binaries.checkFfmpeg()
   if (!ffmpegAvailable) {
@@ -396,6 +407,10 @@ async function startServer() {
   } else {
     console.log('✅ yt-dlp найден');
   }
+
+  await apiProxyReady;
+  // Дальше конфиг перечитывается сам — раз в 6 часов и при отказе всех зеркал
+  ctx.services.apiProxy.startAutoReload();
 
   // Инициализация каталогов (из БД; сеть — только если чего-то нет).
   // Не ждём: первичная загрузка не должна задерживать старт HTTP-сервера.

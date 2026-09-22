@@ -5,30 +5,66 @@ const asyncHandler = require('../lib/async-handler.js');
 function createFileInfoRoutes(ctx) {
     const router = Router();
     const fileInfo = ctx.services.fileInfo;
-    const clients = ctx.services.clients;
 
     // GET /api/file/info
     router.get('/file/info', validate(fileInfoSchema, 'query'), asyncHandler(async (req, res) => {
         const { hash, fileId } = req.validated;
         const clientId = req.query.clientId || req.clientId;
+        try {
+            res.json(await fileInfo.getInfo(hash, fileId, clientId));
+        } catch (e) {
+            if (e.status === 400) return res.status(400).json({ error: e.message });
+            throw e;
+        }
+    }));
 
-        const cachedData = fileInfo.getFromCache(hash, fileId);
-        if (cachedData) {
-            return res.json(cachedData);
+    // GET /api/playback/prepare?hash&fileId&clientId[&timecode=1]
+    //
+    // Всё, что плеер спрашивал перед стартом четырьмя запросами, — одним:
+    // сведения о файле (дорожки, длительность, Dolby Vision), сохранённые
+    // аудио- и субтитровую дорожки и, если timecode=1, позицию просмотра.
+    // Имя файла сюда не входит: плеер берёт его из списка торрентов у себя.
+    //
+    // Дорожки и таймкод читаются из БД мгновенно, а проба файла может занять
+    // десятки секунд — ответ ждёт её, как раньше плеер ждал Promise.all.
+    // Неудача пробы не роняет ответ: fileInfo = null и причина в
+    // fileInfoError, остальное приходит как обычно. Плеер сам решает, можно
+    // ли играть без fileInfo (транскодирование — можно).
+    //
+    // Старые маршруты остаются: js на телевизор приходит с зеркала, и старый
+    // клиент встречается с новым сервером.
+    router.get('/playback/prepare', validate(fileInfoSchema, 'query'), asyncHandler(async (req, res) => {
+        const { hash, fileId } = req.validated;
+        const clientId = req.clientId;
+        const wantTimecode = req.query.timecode === '1';
+
+        const prefs = ctx.services.mediaPrefs.getPrefs(clientId, hash, fileId);
+        let timecode = null;
+        if (wantTimecode) {
+            const tc = ctx.services.timecodes.getTimecode(clientId, hash, fileId);
+            timecode = tc && tc.timecode > 0 ? tc.timecode : 0;
         }
 
-        const client = clients.getClientFromCache(clientId);
-        const torrServerUrl = client?.torrentServer?.url;
-        if (!torrServerUrl) {
-            return res.status(400).json({ error: 'TorrServer URL не найден' });
+        let info = null;
+        let fileInfoError = null;
+        try {
+            info = await fileInfo.getInfo(hash, fileId, clientId);
+        } catch (e) {
+            fileInfoError = e.message;
+            console.warn(`⚠️ [prepare ${hash}/${fileId}] ${e.message}`);
         }
 
-        const fileUrl = `${torrServerUrl}/play/${hash}/${fileId}`;
-        console.log(`🔍 Запрос информации о файле: ${fileUrl}`);
-        const responseData = await fileInfo.getFileInfoViaWorker(fileUrl);
-        fileInfo.saveToCache(hash, fileId, responseData);
-        console.log(`💾 Сохранена информация в кэш для ${hash}/${fileId}`);
-        res.json(responseData);
+        res.json({
+            success: true,
+            fileInfo: info,
+            fileInfoError,
+            prefs: {
+                audioTrack: prefs.audioTrack,
+                subtitleTrack: prefs.subtitleTrack,
+                inherited: prefs.inherited
+            },
+            timecode
+        });
     }));
 
     return router;

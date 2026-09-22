@@ -3,14 +3,10 @@ const { tmdbSearchSchema, tmdbIdSchema, tmdbSeasonSchema, tmdbPersonSchema, tmdb
 const asyncHandler = require('../lib/async-handler.js');
 const { LRUCache } = require('../lib/lru-cache.js');
 
-// Без таймаута зависшее зеркало держало запрос клиента бесконечно
-const TMDB_FETCH_TIMEOUT_MS = 10000;
-const tmdbFetch = (url) => fetch(url, { signal: AbortSignal.timeout(TMDB_FETCH_TIMEOUT_MS) });
-
 // ==================== Подборки главной страницы ====================
 //
 // Клиент (public/js/home.js) не может обращаться к зеркалу TMDB напрямую:
-// tsapi.hnar.online отвечает 302 на api.manhan.one / apitmdb.cubnotrip.top,
+// зеркало (tsapi.hnar.online, адрес в apiproxy.json) отвечает 302 на api.manhan.one / apitmdb.cubnotrip.top,
 // и на самом редиректе нет заголовков Access-Control-Allow-*, поэтому
 // браузер режет запрос ещё до финального 200. Ходим только с сервера.
 //
@@ -70,6 +66,16 @@ function rankCredit(raw) {
 function createTmdbRoutes(ctx) {
     const router = Router();
     const tmdb = ctx.services.tmdb;
+    // Зеркала TMDB из apiproxy.json (services/api-proxy.js).
+    //
+    // url в обработчиках ниже — путь БЕЗ базы и без api_key: базу и ключ
+    // tmdbGet подставляет свои для каждого зеркала и сам переходит к
+    // следующему при отказе. Заодно ключ перестал попадать в лог.
+    //
+    // Раньше схема исходящего запроса бралась из req.protocol, то есть
+    // зависела от того, как клиент достучался до нашего сервера. Теперь она
+    // часть адреса зеркала в конфиге. Таймаут (10 с) — там же.
+    const apiProxy = ctx.services.apiProxy;
 
     // POST /api/tmdb/cache/refresh — принудительно перекачать архивы TMDB.
     // При старте архивы не качаются, если кэш уже есть в БД.
@@ -83,14 +89,13 @@ function createTmdbRoutes(ctx) {
         // GET /api/tmdb/search
     router.get('/tmdb/search', validate(tmdbSearchSchema, 'query'), asyncHandler(async (req, res) => {
         const { query, year, type } = req.validated;
-        const protocol = req.protocol || (req.headers['x-forwarded-proto'] || 'http').split(',')[0];
         const endpoint = type === 'tv' ? 'tv' : 'movie';
-        let url = `${protocol}://tsapi.hnar.online/search/${endpoint}?api_key=${tmdb.TMDB_API_KEY}&query=${encodeURIComponent(query)}&language=ru-RU`;
+        let url = `search/${endpoint}?query=${encodeURIComponent(query)}&language=ru-RU`;
         if (year) {
             url += type === 'tv' ? `&first_air_date_year=${year}` : `&year=${year}`;
         }
         console.log(`🔍 Прокси запрос к TMDB (${type}): ${url}`);
-        const response = await tmdbFetch(url);
+        const response = await apiProxy.tmdbGet(url);
         if (!response.ok) {
             return res.status(response.status === 404 ? 404 : 502).json({ error: `TMDB: HTTP ${response.status}` });
         }
@@ -98,10 +103,71 @@ function createTmdbRoutes(ctx) {
         res.json(data);
     }));
 
+    // GET /api/tmdb/search/all?query=…[&year=…]
+    //
+    // Глобальный поиск фильмов и сериалов. Раньше клиент сам делал два
+    // запроса (type=movie и type=tv) и склеивал ответы; теперь оба уходят
+    // отсюда параллельно, а телевизору — один запрос и готовый список в том
+    // виде, что он собирал сам: media_type, title/name, дата, оценка, постер.
+    //
+    // TMDB /search/multi не подходит: он отдаёт 20 результатов на страницу на
+    // ВСЕ типы вместе (плюс людей), то есть вдвое меньше, чем пара запросов.
+    //
+    // Упал один из двух — отдаём второй с partial: true, а не 502: фильмы без
+    // сериалов лучше пустого экрана. 502 — только если не ответил ни один.
+    router.get('/tmdb/search/all', validate(tmdbSearchSchema, 'query'), asyncHandler(async (req, res) => {
+        const { query, year } = req.validated;
+        const q = encodeURIComponent(query);
+        console.log(`🔍 Прокси запрос к TMDB (фильмы + сериалы): ${query}${year ? ' ' + year : ''}`);
+
+        const searchType = async (type) => {
+            let url = `search/${type}?query=${q}&language=ru-RU`;
+            if (year) url += type === 'tv' ? `&first_air_date_year=${year}` : `&year=${year}`;
+            try {
+                const response = await apiProxy.tmdbGet(url);
+                if (!response.ok) return { ok: false, results: [], reason: `HTTP ${response.status}` };
+                const data = await response.json();
+                return { ok: true, results: Array.isArray(data && data.results) ? data.results : [] };
+            } catch (e) {
+                return { ok: false, results: [], reason: e.message };
+            }
+        };
+
+        const [movies, tv] = await Promise.all([searchType('movie'), searchType('tv')]);
+        if (!movies.ok && !tv.ok) {
+            return res.status(502).json({ error: `TMDB: ${movies.reason}` });
+        }
+
+        const pick = (item, mediaType) => {
+            const isTv = mediaType === 'tv';
+            const title = isTv ? item.name : item.title;
+            const out = {
+                id: item.id,
+                media_type: mediaType,
+                title,
+                name: title,
+                vote_average: item.vote_average,
+                vote_count: item.vote_count,
+                overview: item.overview,
+                poster_path: item.poster_path,
+                backdrop_path: item.backdrop_path
+            };
+            if (isTv) out.first_air_date = item.first_air_date;
+            else out.release_date = item.release_date;
+            return out;
+        };
+        const results = movies.results.map(i => pick(i, 'movie')).concat(tv.results.map(i => pick(i, 'tv')));
+        // Та же сортировка, что была на клиенте: оценка, при равенстве — число голосов
+        results.sort((a, b) => (b.vote_average || 0) - (a.vote_average || 0) || (b.vote_count || 0) - (a.vote_count || 0));
+
+        const partial = !movies.ok || !tv.ok;
+        if (partial) console.warn(`⚠️ Поиск «${query}»: ${!movies.ok ? 'фильмы — ' + movies.reason : 'сериалы — ' + tv.reason}`);
+        res.json({ success: true, results, partial });
+    }));
+
     // GET /api/tmdb/details
     router.get('/tmdb/details', validate(tmdbIdSchema, 'query'), asyncHandler(async (req, res) => {
         const { id, type } = req.validated;
-        const protocol = req.protocol || (req.headers['x-forwarded-proto'] || 'http').split(',')[0];
         // Payload лежит в БД текстом и отдаётся как есть: разбирать его,
         // чтобы Express тут же сериализовал обратно, незачем.
         const cachedPayload = tmdb.getDetailPayload(type, id);
@@ -110,9 +176,9 @@ function createTmdbRoutes(ctx) {
         }
         try {
             const endpoint = type === 'tv' ? 'tv' : 'movie';
-            const url = `${protocol}://tsapi.hnar.online/${endpoint}/${id}?api_key=${tmdb.TMDB_API_KEY}&language=ru-RU&append_to_response=credits,videos,images,similar,recommendations`;
+            const url = `${endpoint}/${id}?language=ru-RU&append_to_response=credits,videos,images,similar,recommendations`;
             console.log(`🔍 Прокси запрос к TMDB (детали ${type}): ${url}`);
-            const response = await tmdbFetch(url);
+            const response = await apiProxy.tmdbGet(url);
             if (!response.ok) {
                 if (response.status === 404) return res.status(404).json({ error: 'Контент не найден' });
                 throw new Error(`HTTP ${response.status}`);
@@ -181,16 +247,15 @@ function createTmdbRoutes(ctx) {
     // GET /api/tmdb/item
     router.get('/tmdb/item', validate(tmdbIdSchema, 'query'), asyncHandler(async (req, res) => {
         const { id, type } = req.validated;
-        const protocol = req.protocol || (req.headers['x-forwarded-proto'] || 'http').split(',')[0];
         const cachedData = tmdb.getFromCache(type, id);
         if (cachedData) {
             return res.json(cachedData);
         }
         try {
             const endpoint = type === 'tv' ? 'tv' : 'movie';
-            const url = `${protocol}://tsapi.hnar.online/${endpoint}/${id}?api_key=${tmdb.TMDB_API_KEY}&language=ru-RU`;
+            const url = `${endpoint}/${id}?language=ru-RU`;
             console.log(`🔍 Прокси запрос к TMDB (item ${type}): ${url}`);
-            const response = await tmdbFetch(url);
+            const response = await apiProxy.tmdbGet(url);
             if (!response.ok) {
                 if (response.status === 404) return res.status(404).json({ error: 'Контент не найден' });
                 throw new Error(`HTTP ${response.status}`);
@@ -224,7 +289,6 @@ function createTmdbRoutes(ctx) {
             return res.json({ success: true, items: [] });
         }
 
-        const protocol = req.protocol || (req.headers['x-forwarded-proto'] || 'http').split(',')[0];
         const endpoint = type === 'tv' ? 'tv' : 'movie';
 
         // Лёгкая проекция — клиенту для постеров нужны только эти поля
@@ -245,8 +309,8 @@ function createTmdbRoutes(ctx) {
             }
             // 2. Запрос к tsapi
             try {
-                const url = `${protocol}://tsapi.hnar.online/${endpoint}/${id}?api_key=${tmdb.TMDB_API_KEY}&language=ru-RU`;
-                const response = await tmdbFetch(url);
+                const url = `${endpoint}/${id}?language=ru-RU`;
+                const response = await apiProxy.tmdbGet(url);
                 if (!response.ok) {
                     return { id: Number(id), poster_path: null, title: null, media_type: type };
                 }
@@ -279,11 +343,10 @@ function createTmdbRoutes(ctx) {
     // GET /api/tmdb/season
     router.get('/tmdb/season', validate(tmdbSeasonSchema, 'query'), asyncHandler(async (req, res) => {
         const { id, seasonNumber } = req.validated;
-        const protocol = req.protocol || (req.headers['x-forwarded-proto'] || 'http').split(',')[0];
         try {
-            const url = `${protocol}://tsapi.hnar.online/tv/${id}/season/${seasonNumber}?api_key=${tmdb.TMDB_API_KEY}&language=ru-RU`;
+            const url = `tv/${id}/season/${seasonNumber}?language=ru-RU`;
             console.log(`🔍 Прокси запрос к TMDB (сезон ${seasonNumber}): ${url}`);
-            const response = await tmdbFetch(url);
+            const response = await apiProxy.tmdbGet(url);
             if (!response.ok) {
                 if (response.status === 404) return res.status(404).json({ error: 'Сезон не найден' });
                 throw new Error(`HTTP ${response.status}`);
@@ -312,11 +375,10 @@ function createTmdbRoutes(ctx) {
     // GET /api/tmdb/seasons
     router.get('/tmdb/seasons', validate(tmdbIdSchema, 'query'), asyncHandler(async (req, res) => {
         const { id } = req.validated;
-        const protocol = req.protocol || (req.headers['x-forwarded-proto'] || 'http').split(',')[0];
         try {
-            const url = `${protocol}://tsapi.hnar.online/tv/${id}?api_key=${tmdb.TMDB_API_KEY}&language=ru-RU`;
+            const url = `tv/${id}?language=ru-RU`;
             console.log(`🔍 Прокси запрос к TMDB (все сезоны): ${url}`);
-            const response = await tmdbFetch(url);
+            const response = await apiProxy.tmdbGet(url);
             if (!response.ok) throw new Error(`HTTP ${response.status}`);
             const data = await response.json();
             const seasons = data.seasons?.map(season => ({
@@ -349,13 +411,12 @@ function createTmdbRoutes(ctx) {
             return res.json({ success: true, personId: id, cached: true, items: cached.items });
         }
 
-        const protocol = req.protocol || (req.headers['x-forwarded-proto'] || 'http').split(',')[0];
-        const url = `${protocol}://tsapi.hnar.online/person/${id}/combined_credits` +
-            `?api_key=${tmdb.TMDB_API_KEY}&language=ru-RU`;
+        const url = `person/${id}/combined_credits` +
+            `?language=ru-RU`;
 
         try {
             console.log(`🔍 Прокси запрос к TMDB (фильмография ${id}): ${url}`);
-            const response = await tmdbFetch(url);
+            const response = await apiProxy.tmdbGet(url);
             if (!response.ok) throw new Error(`HTTP ${response.status}`);
             const data = await response.json();
             const cast = Array.isArray(data && data.cast) ? data.cast : [];
@@ -425,13 +486,12 @@ function createTmdbRoutes(ctx) {
             return res.json({ success: true, preset, cached: true, items: cached.items });
         }
 
-        const protocol = req.protocol || (req.headers['x-forwarded-proto'] || 'http').split(',')[0];
-        let url = `${protocol}://tsapi.hnar.online/${cfg.path}?api_key=${tmdb.TMDB_API_KEY}&language=ru-RU&page=${pageNum}`;
+        let url = `${cfg.path}?language=ru-RU&page=${pageNum}`;
         if (cfg.query) url += `&${cfg.query}`;
 
         try {
             console.log(`🔍 Прокси запрос к TMDB (подборка ${preset}): ${url}`);
-            const response = await tmdbFetch(url);
+            const response = await apiProxy.tmdbGet(url);
             if (!response.ok) throw new Error(`HTTP ${response.status}`);
             const data = await response.json();
             const results = Array.isArray(data && data.results) ? data.results : [];

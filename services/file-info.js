@@ -63,7 +63,34 @@ function createFileInfoService(ctx) {
         };
     }
 
-    return { getFromCache, saveToCache, getFileInfoViaWorker };
+    /**
+     * Сведения о файле раздачи: кэш → проба через TorrServer клиента.
+     * Общий путь для /api/file/info и /api/playback/prepare.
+     *
+     * @throws {Error} err.status = 400, если у клиента не настроен TorrServer;
+     *   иначе — ошибка пробы (ffprobe не разобрал файл)
+     */
+    async function getInfo(hash, fileId, clientId) {
+        const cached = getFromCache(hash, fileId);
+        if (cached) return cached;
+
+        const client = ctx.services.clients.getClientFromCache(clientId);
+        const torrServerUrl = client?.torrentServer?.url;
+        if (!torrServerUrl) {
+            const err = new Error('TorrServer URL не найден');
+            err.status = 400;
+            throw err;
+        }
+
+        const fileUrl = `${torrServerUrl}/play/${hash}/${fileId}`;
+        console.log(`🔍 Запрос информации о файле: ${fileUrl}`);
+        const data = await getFileInfoViaWorker(fileUrl);
+        saveToCache(hash, fileId, data);
+        console.log(`💾 Сохранена информация в кэш для ${hash}/${fileId}`);
+        return data;
+    }
+
+    return { getFromCache, saveToCache, getFileInfoViaWorker, getInfo };
 }
 
 module.exports = { createFileInfoService };

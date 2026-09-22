@@ -21,6 +21,9 @@ const crypto = require('crypto');
 // /play/<hash>/<fileId> — формат ссылки TorrServer
 const TORRSERVER_PLAY_RE = /\/play\/([A-Za-z0-9]{8,64})\/(\d+)/;
 const URL_KEY_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+// Таймаут повторной пробы: раздача уже прогрета первой попыткой, но на редких
+// сидах и больших MKV голова файла может собираться и дольше 15 с.
+const RETRY_TIMEOUT_MS = 40000;
 
 function probeKey(inputUrl) {
     const match = TORRSERVER_PLAY_RE.exec(inputUrl);
@@ -55,6 +58,40 @@ function createProbeService(ctx) {
         }
     }
 
+    function isUsable(data) {
+        return !!(data && Array.isArray(data.streams) && data.streams.length > 0);
+    }
+
+    /**
+     * Проба с одним повтором.
+     *
+     * Первая проба обычно приходится на холодную раздачу: TorrServer ещё ищет
+     * пиров и тянет голову файла, и ffprobe упирается в таймаут. Скачанные
+     * куски при этом остаются в кэше TorrServer, поэтому повтор проходит почти
+     * мгновенно — то есть первая попытка заодно работает прогревом. Раньше
+     * прогревом служил сам человек: /api/file/info отдавал 500, и всё
+     * получалось со второго запуска.
+     *
+     * @returns {Promise<object|null>} null, если не удались обе попытки
+     */
+    async function runProbe(inputUrl) {
+        try {
+            const first = await ffprobe.probe(inputUrl);
+            if (isUsable(first)) return first;
+            console.warn('[probe] первая проба без потоков, пробуем ещё раз');
+        } catch (e) {
+            console.warn(`[probe] первая проба не удалась (${e.message}), пробуем ещё раз`);
+        }
+        try {
+            const second = await ffprobe.probe(inputUrl, RETRY_TIMEOUT_MS);
+            if (isUsable(second)) return second;
+            console.warn('[probe] ffprobe не смог разобрать файл: в пробе нет потоков');
+        } catch (e) {
+            console.warn(`[probe] ffprobe не смог разобрать файл: ${e.message}`);
+        }
+        return null;
+    }
+
     /**
      * Полная проба файла. Порядок: память → БД → ffprobe.
      * @returns {Promise<object|null>} null, если проба не удалась
@@ -74,8 +111,8 @@ function createProbeService(ctx) {
         const running = inFlight.get(key);
         if (running) return running;
 
-        const task = ffprobe.probe(inputUrl).then((data) => {
-            if (data && Array.isArray(data.streams) && data.streams.length > 0) {
+        const task = runProbe(inputUrl).then((data) => {
+            if (data) {
                 ffprobeCache.set(key, data);
                 try {
                     repos.probes.set(key, JSON.stringify(data));
@@ -84,9 +121,6 @@ function createProbeService(ctx) {
                 }
                 return data;
             }
-            return null;
-        }).catch((e) => {
-            console.warn(`[probe] ffprobe не смог разобрать файл: ${e.message}`);
             return null;
         }).finally(() => {
             inFlight.delete(key);

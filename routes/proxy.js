@@ -76,8 +76,18 @@ function createProxyRoutes(ctx) {
     const { version } = ctx;
     const publicDir = resolvePublicDir();
 
-    // GET / — главная страница: зеркало, иначе локальный файл
+    // GET / — главная страница: зеркало, иначе локальный файл.
+    // ?local=1 — сразу локальный public/index.html, как у воркеров ниже: без
+    // этого правки разметки (новые экраны, пункты настроек) при локальной
+    // отладке не было видно — страница всё равно приезжала с GitHub.
     router.get('/', asyncHandler(async (req, res) => {
+        if (req.query.local === '1') {
+            res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+            res.setHeader('Content-Type', 'text/html; charset=utf-8');
+            const ok = await sendLocalFile(res, path.join(publicDir, 'index.html'));
+            if (!ok && !res.headersSent) res.status(404).send('нет public/index.html');
+            return;
+        }
         await sendMirrorOrLocal(
             res,
             'https://cash94.github.io/msx/index.html',
