@@ -69,6 +69,9 @@ jobs:
           name: ${{ matrix.output }}
           path: ${{ matrix.output }}
           compression-level: 0
+          # Бинарники скачиваются сразу после сборки; дольше хранить незачем, а
+          # артефакты приватного репо съедают квоту хранилища Actions (500 МБ)
+          retention-days: 2
 
   build-macos-arm64:
     runs-on: macos-14
@@ -96,6 +99,9 @@ jobs:
           name: TorrStream-macos-arm64
           path: TorrStream-macos-arm64
           compression-level: 0
+          # Бинарники скачиваются сразу после сборки; дольше хранить незачем, а
+          # артефакты приватного репо съедают квоту хранилища Actions (500 МБ)
+          retention-days: 2
 
   build-linux-arm64:
     runs-on: ubuntu-latest
@@ -133,3 +139,6 @@ jobs:
           name: TorrStream-linux-arm64
           path: TorrStream-linux-arm64
           compression-level: 0
+          # Бинарники скачиваются сразу после сборки; дольше хранить незачем, а
+          # артефакты приватного репо съедают квоту хранилища Actions (500 МБ)
+          retention-days: 2
