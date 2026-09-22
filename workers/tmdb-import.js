@@ -82,11 +82,38 @@ function importZip(importerName, zipPath) {
     return { files, failed, planned, applied, ok: applied === planned };
 }
 
+/**
+ * Обратная операция: таблица → zip в том же формате, что читает importZip
+ * (файлы movie_123.json / tv_456.json в корне архива). Из такого архива
+ * другие серверы наполняют кэш деталей (адрес — tmdbDetails в apiproxy.json).
+ *
+ * Пишем во временный файл и переименовываем: раздающий веб-сервер не должен
+ * увидеть недописанный архив.
+ */
+const EXPORT_TABLES = { tmdb_details: true, tmdb_basic: true };
+
+function exportZip(table, zipPath) {
+    if (!EXPORT_TABLES[table]) throw new Error(`Выгрузка таблицы ${table} не поддерживается`);
+    const conn = getDb();
+    const zip = new AdmZip();
+    let files = 0;
+    for (const row of conn.prepare(`SELECT media_type, tmdb_id, payload FROM ${table}`).iterate()) {
+        zip.addFile(`${row.media_type}_${row.tmdb_id}.json`, Buffer.from(row.payload, 'utf8'));
+        files++;
+    }
+    const tmp = zipPath + '.tmp';
+    zip.writeZip(tmp);
+    require('fs').renameSync(tmp, zipPath);
+    return { files, size: require('fs').statSync(zipPath).size };
+}
+
 parentPort.on('message', (task) => {
     try {
-        if (task.type !== 'importZip') throw new Error(`Неизвестная задача: ${task.type}`);
         const started = Date.now();
-        const result = importZip(task.importer, task.zipPath);
+        let result;
+        if (task.type === 'importZip') result = importZip(task.importer, task.zipPath);
+        else if (task.type === 'exportZip') result = exportZip(task.table, task.zipPath);
+        else throw new Error(`Неизвестная задача: ${task.type}`);
         parentPort.postMessage({ success: true, ...result, ms: Date.now() - started });
     } catch (error) {
         parentPort.postMessage({ success: false, error: error.message });

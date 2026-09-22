@@ -1,4 +1,7 @@
 const { Router } = require('express');
+const fs = require('fs');
+const path = require('path');
+const { pipeline } = require('stream/promises');
 const { tmdbSearchSchema, tmdbIdSchema, tmdbSeasonSchema, tmdbPersonSchema, tmdbCollectionSchema, validate } = require('../lib/validation');
 const asyncHandler = require('../lib/async-handler.js');
 const { LRUCache } = require('../lib/lru-cache.js');
@@ -170,77 +173,58 @@ function createTmdbRoutes(ctx) {
         const { id, type } = req.validated;
         // Payload лежит в БД текстом и отдаётся как есть: разбирать его,
         // чтобы Express тут же сериализовал обратно, незачем.
-        const cachedPayload = tmdb.getDetailPayload(type, id);
-        if (cachedPayload) {
-            return res.type('json').send(cachedPayload);
+        const cached = tmdb.getDetailEntry(type, id);
+        if (cached) {
+            // Устаревшие детали отдаём сразу, а свежие подтягиваем в фоне —
+            // к следующему открытию карточки они уже будут в кэше. Раньше
+            // запись, попавшая в БД, не обновлялась никогда: у сериала не
+            // появлялись новые сезоны, не менялись рейтинг и актёры.
+            if (tmdb.isDetailStale(cached.cachedAt)) tmdb.refreshDetailsInBackground(type, id);
+            return res.type('json').send(cached.payload);
         }
         try {
-            const endpoint = type === 'tv' ? 'tv' : 'movie';
-            const url = `${endpoint}/${id}?language=ru-RU&append_to_response=credits,videos,images,similar,recommendations`;
-            console.log(`🔍 Прокси запрос к TMDB (детали ${type}): ${url}`);
-            const response = await apiProxy.tmdbGet(url);
-            if (!response.ok) {
-                if (response.status === 404) return res.status(404).json({ error: 'Контент не найден' });
-                throw new Error(`HTTP ${response.status}`);
-            }
-            const data = await response.json();
-            const enrichedData = {
-                ...data,
-                type: type,
-                title: type === 'tv' ? data.name : data.title,
-                original_title: type === 'tv' ? data.original_name : data.original_title,
-                release_date: type === 'tv' ? data.first_air_date : data.release_date,
-                seasons: type === 'tv' ? data.seasons?.map(season => ({
-                    id: season.id, season_number: season.season_number,
-                    episode_count: season.episode_count, air_date: season.air_date,
-                    poster_path: season.poster_path, name: season.name, overview: season.overview
-                })) : undefined,
-                cast: data.credits?.cast?.slice(0, 20).map(person => ({
-                    id: person.id, name: person.name, character: person.character,
-                    profile_path: person.profile_path, order: person.order
-                })),
-                crew: {
-                    directors: data.credits?.crew?.filter(p => p.job === 'Director').map(p => ({
-                        id: p.id, name: p.name, profile_path: p.profile_path
-                    })),
-                    writers: data.credits?.crew?.filter(p => p.job === 'Writer' || p.job === 'Screenplay').map(p => ({
-                        id: p.id, name: p.name, job: p.job, profile_path: p.profile_path
-                    }))
-                },
-                videos: data.videos?.results?.filter(v => v.site === 'YouTube').map(v => ({
-                    key: v.key, name: v.name, type: v.type, official: v.official
-                })),
-                images: {
-                    posters: data.images?.posters?.slice(0, 10).map(img => ({
-                        file_path: img.file_path, width: img.width, height: img.height, iso_639_1: img.iso_639_1
-                    })),
-                    backdrops: data.images?.backdrops?.slice(0, 10).map(img => ({
-                        file_path: img.file_path, width: img.width, height: img.height
-                    }))
-                },
-                similar: data.similar?.results?.slice(0, 12).map(item => ({
-                    id: item.id, title: type === 'tv' ? item.name : item.title,
-                    poster_path: item.poster_path,
-                    release_date: type === 'tv' ? item.first_air_date : item.release_date,
-                    vote_average: item.vote_average
-                })),
-                recommendations: data.recommendations?.results?.slice(0, 12).map(item => ({
-                    id: item.id, title: type === 'tv' ? item.name : item.title,
-                    poster_path: item.poster_path,
-                    release_date: type === 'tv' ? item.first_air_date : item.release_date,
-                    vote_average: item.vote_average
-                }))
-            };
-            // Сохраняем в кэш
-            try {
-                tmdb.saveDetailToCache(type, id, enrichedData);
-            } catch (cacheError) {
-                console.error('⚠️ Ошибка при сохранении в кэш:', cacheError.message);
-            }
+            console.log(`🔍 Прокси запрос к TMDB (детали ${type}/${id})`);
+            const enrichedData = await tmdb.fetchAndSaveDetails(type, id);
+            if (enrichedData === null) return res.status(404).json({ error: 'Контент не найден' });
             res.json(enrichedData);
         } catch (error) {
             console.error('❌ Ошибка TMDB прокси (details):', error);
             res.status(500).json({ error: 'Ошибка при запросе к TMDB', details: error.message });
+        }
+    }));
+
+    // ---- Синхронизация и выгрузка кэша деталей (сервер-источник архива) ----
+    //
+    // Замена прежнего sync_tmdb_details.sh, который работал по папкам
+    // tmdbCache / tmdbCacheDetails. Теперь всё в БД, и скрипт только дёргает
+    // эти два эндпоинта (tools/sync_tmdb_details.sh).
+
+    // POST /api/tmdb/details/sync?scope=all|catalogs&refresh=1
+    // Запускает синхронизацию и сразу отвечает; ход — в GET того же адреса.
+    router.post('/tmdb/details/sync', ctx.middleware.requireAdmin, (req, res) => {
+        const scope = req.query.scope === 'all' ? 'all' : 'catalogs';
+        const refresh = req.query.refresh === '1' || req.query.refresh === 'true';
+        tmdb.syncDetails({ scope, refresh });
+        res.json({ success: true, started: true, state: tmdb.getSyncState() });
+    });
+
+    // GET /api/tmdb/details/sync — ход текущей или итог последней синхронизации
+    router.get('/tmdb/details/sync', ctx.middleware.requireAdmin, (req, res) => {
+        res.json({ success: true, state: tmdb.getSyncState() });
+    });
+
+    // GET /api/tmdb/details/archive — zip всего кэша деталей в формате импорта
+    router.get('/tmdb/details/archive', ctx.middleware.requireAdmin, asyncHandler(async (req, res) => {
+        const zipPath = path.join(ctx.config.APP_DIR, `tmdbCacheDetails.export-${process.pid}-${Date.now()}.zip`);
+        try {
+            const result = await tmdb.exportDetailsArchive(zipPath);
+            console.log(`📦 Архив деталей: ${result.files} записей, ${(result.size / 1048576).toFixed(1)} МБ за ${result.ms} мс`);
+            res.setHeader('Content-Type', 'application/zip');
+            res.setHeader('Content-Length', result.size);
+            res.setHeader('X-Entries', result.files);
+            await pipeline(fs.createReadStream(zipPath), res);
+        } finally {
+            fs.promises.unlink(zipPath).catch(() => { });
         }
     }));
 

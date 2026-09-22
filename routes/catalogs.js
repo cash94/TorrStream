@@ -21,6 +21,8 @@ function createCatalogsRoutes(ctx) {
                     console.error(`❌ Ошибка кэширования для ${name}:`, err.message);
                 }
             }
+            // Детали для новых элементов каталога — тем же заходом
+            catalogs.syncCatalogDetails();
         })();
     }
 

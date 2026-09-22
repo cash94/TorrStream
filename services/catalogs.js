@@ -48,6 +48,9 @@ const CATALOG_DISPLAY_NAMES = {
 // Сколько каталогов качаем одновременно
 const UPDATE_CONCURRENCY = 3;
 const UPDATE_INTERVAL_MS = 6 * 60 * 60 * 1000;
+// Актуализация деталей после старта — не сразу: сервер в это время и так
+// занят (каталоги, архивы, первые запросы телевизоров)
+const DETAILS_SYNC_STARTUP_DELAY_MS = 2 * 60 * 1000;
 
 /**
  * Каталоги релизов.
@@ -251,12 +254,33 @@ function createCatalogsService(ctx) {
         }
 
         tmdb.downloadAndExtractCache().catch(e => console.error('❌ Фоновое обновление TMDB кэша не удалось:', e.message));
-        tmdb.downloadAndExtractCacheDetails().catch(e => console.error('❌ Фоновое обновление TMDB деталей не удалось:', e.message));
+        // Актуализация деталей — только после архива: на пустой БД она иначе
+        // пошла бы за всеми тысячами карточек по одной, хотя архив привезёт их разом
+        tmdb.downloadAndExtractCacheDetails()
+            .catch(e => console.error('❌ Фоновое обновление TMDB деталей не удалось:', e.message))
+            .then(() => { startupSyncTimer = setTimeout(syncCatalogDetails, DETAILS_SYNC_STARTUP_DELAY_MS); });
     }
+
+    /**
+     * Детали для каждого элемента каталогов: чего нет в кэше — догружается.
+     * Устаревшие здесь не перезапрашиваются — это тысячи тяжёлых запросов к
+     * зеркалу с каждой установки. Их освежает открытие карточки (фоном, см.
+     * /api/tmdb/details) и архив с сервера-источника (tools/sync_tmdb_details.sh).
+     */
+    function syncCatalogDetails() {
+        startupSyncTimer = null;
+        // Ни архив, ни что-либо ещё не наполнило таблицу — поштучно не тянем
+        if (ctx.db.tableCount('tmdb_details') === 0) return;
+        tmdb.syncDetails({ scope: 'catalogs', refresh: false });
+    }
+
+    let startupSyncTimer = null;
 
     const updateInterval = setInterval(() => {
         console.log('⏰ Запланированное обновление каталогов (каждые 6 часов)');
-        updateAll().catch(e => console.error('❌ Обновление каталогов:', e.message));
+        updateAll()
+            .then(results => { if (results && results.changed.length) syncCatalogDetails(); })
+            .catch(e => console.error('❌ Обновление каталогов:', e.message));
     }, UPDATE_INTERVAL_MS);
 
     return {
@@ -272,7 +296,11 @@ function createCatalogsService(ctx) {
         updateAll,
         initialize,
         downloadAndExtractGzip,
-        stop() { clearInterval(updateInterval); }
+        syncCatalogDetails,
+        stop() {
+            clearInterval(updateInterval);
+            if (startupSyncTimer) clearTimeout(startupSyncTimer);
+        }
     };
 }
 

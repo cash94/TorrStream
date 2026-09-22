@@ -80,15 +80,21 @@ function createTmdbService(ctx) {
      * лежит текст.
      */
     function getDetailPayload(mediaType, id) {
+        const entry = getDetailEntry(mediaType, id);
+        return entry ? entry.payload : null;
+    }
+
+    /** { payload, cachedAt } или null. В LRU лежит та же пара — дата нужна для обновления. */
+    function getDetailEntry(mediaType, id) {
         const key = `${mediaType}_${id}`;
         if (tmdbDetailCache.has(key)) {
             return tmdbDetailCache.get(key);
         }
         try {
-            const payload = repos.tmdbDetails.getRaw(mediaType, id);
-            if (payload !== null) {
-                tmdbDetailCache.set(key, payload);
-                return payload;
+            const entry = repos.tmdbDetails.getEntry(mediaType, id);
+            if (entry !== null) {
+                tmdbDetailCache.set(key, entry);
+                return entry;
             }
         } catch (e) {
             console.error(`Ошибка чтения кэша деталей TMDB ${key}:`, e.message);
@@ -111,7 +117,7 @@ function createTmdbService(ctx) {
     function saveDetailToCache(mediaType, id, data) {
         const key = `${mediaType}_${id}`;
         const payload = JSON.stringify(data);
-        tmdbDetailCache.set(key, payload);
+        tmdbDetailCache.set(key, { payload, cachedAt: Date.now() });
         try {
             repos.tmdbDetails.set(mediaType, id, payload);
         } catch (e) {
@@ -255,6 +261,223 @@ function createTmdbService(ctx) {
         });
     }
 
+    // ---- Детали: запрос к TMDB, обновление, синхронизация ----
+
+    // Детали старше этого срока открытие карточки обновляет в фоне, а
+    // синхронизация (syncDetails) перезапрашивает. Тот же горизонт, что у
+    // базового кэша (TMDB_BASIC_TTL в lib/repositories.js).
+    const DETAILS_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+
+    /** Ответ TMDB → формат /api/tmdb/details (прежде жил прямо в роуте). */
+    function enrichDetails(data, type) {
+        return {
+            ...data,
+            type: type,
+            title: type === 'tv' ? data.name : data.title,
+            original_title: type === 'tv' ? data.original_name : data.original_title,
+            release_date: type === 'tv' ? data.first_air_date : data.release_date,
+            seasons: type === 'tv' ? data.seasons?.map(season => ({
+                id: season.id, season_number: season.season_number,
+                episode_count: season.episode_count, air_date: season.air_date,
+                poster_path: season.poster_path, name: season.name, overview: season.overview
+            })) : undefined,
+            cast: data.credits?.cast?.slice(0, 20).map(person => ({
+                id: person.id, name: person.name, character: person.character,
+                profile_path: person.profile_path, order: person.order
+            })),
+            crew: {
+                directors: data.credits?.crew?.filter(p => p.job === 'Director').map(p => ({
+                    id: p.id, name: p.name, profile_path: p.profile_path
+                })),
+                writers: data.credits?.crew?.filter(p => p.job === 'Writer' || p.job === 'Screenplay').map(p => ({
+                    id: p.id, name: p.name, job: p.job, profile_path: p.profile_path
+                }))
+            },
+            videos: data.videos?.results?.filter(v => v.site === 'YouTube').map(v => ({
+                key: v.key, name: v.name, type: v.type, official: v.official
+            })),
+            images: {
+                posters: data.images?.posters?.slice(0, 10).map(img => ({
+                    file_path: img.file_path, width: img.width, height: img.height, iso_639_1: img.iso_639_1
+                })),
+                backdrops: data.images?.backdrops?.slice(0, 10).map(img => ({
+                    file_path: img.file_path, width: img.width, height: img.height
+                }))
+            },
+            similar: data.similar?.results?.slice(0, 12).map(item => ({
+                id: item.id, title: type === 'tv' ? item.name : item.title,
+                poster_path: item.poster_path,
+                release_date: type === 'tv' ? item.first_air_date : item.release_date,
+                vote_average: item.vote_average
+            })),
+            recommendations: data.recommendations?.results?.slice(0, 12).map(item => ({
+                id: item.id, title: type === 'tv' ? item.name : item.title,
+                poster_path: item.poster_path,
+                release_date: type === 'tv' ? item.first_air_date : item.release_date,
+                vote_average: item.vote_average
+            }))
+        };
+    }
+
+    // Один запрос на запись, сколько бы потребителей её ни ждало: открытие
+    // карточки и синхронизация могут попросить одно и то же одновременно
+    const detailsInFlight = new Map();
+
+    /**
+     * Запрашивает детали у TMDB и кладёт в кэш (RAM + БД).
+     * @returns {Promise<object|null>} обогащённые детали; null — TMDB ответил 404
+     */
+    function fetchAndSaveDetails(type, id) {
+        const key = `${type}_${id}`;
+        if (detailsInFlight.has(key)) return detailsInFlight.get(key);
+        const run = (async () => {
+            const endpoint = type === 'tv' ? 'tv' : 'movie';
+            const response = await apiProxy.tmdbGet(
+                `${endpoint}/${id}?language=ru-RU&append_to_response=credits,videos,images,similar,recommendations`);
+            if (response.status === 404) return null;
+            if (!response.ok) throw new Error(`HTTP ${response.status}`);
+            const enriched = enrichDetails(await response.json(), type);
+            saveDetailToCache(type, id, enriched);
+            return enriched;
+        })().finally(() => detailsInFlight.delete(key));
+        detailsInFlight.set(key, run);
+        return run;
+    }
+
+    function isDetailStale(cachedAt) {
+        return Date.now() - (cachedAt || 0) >= DETAILS_TTL_MS;
+    }
+
+    /**
+     * Устаревшие детали — перезапросить в фоне. Вызывающий отдаёт клиенту то,
+     * что уже есть: ждать TMDB ради карточки, которая и так открылась, незачем.
+     */
+    function refreshDetailsInBackground(type, id) {
+        fetchAndSaveDetails(type, id).catch(e => {
+            console.warn(`⚠️ Фоновое обновление деталей ${type}/${id}: ${e.message}`);
+        });
+    }
+
+    /** Все уникальные {type, id} из загруженных каталогов. */
+    function catalogDetailIds() {
+        const catalogs = ctx.services.catalogs;
+        const seen = new Set();
+        const list = [];
+        if (!catalogs) return list;
+        for (const name of Object.keys(catalogs.CATALOG_SOURCES)) {
+            const data = catalogs.getData(name);
+            if (!data) continue;
+            const defaultType = /tv|series/.test(name) ? 'tv' : 'movie';
+            for (const item of data.items || []) {
+                if (!item || !item.id) continue;
+                const type = item.media_type === 'tv' ? 'tv' : (item.media_type === 'movie' ? 'movie' : defaultType);
+                const key = `${type}_${item.id}`;
+                if (seen.has(key)) continue;
+                seen.add(key);
+                list.push({ type, id: String(item.id) });
+            }
+        }
+        return list;
+    }
+
+    const SYNC_CONCURRENCY = 4;
+    const SYNC_PAUSE_MS = 150;
+    let syncState = null;   // текущая или последняя синхронизация — для GET /api/tmdb/details/sync
+
+    /**
+     * Приводит кэш деталей в соответствие со списком.
+     *
+     * options:
+     *   scope   'catalogs' — элементы каталогов; 'all' — ещё и всё из базового
+     *           кэша (как делал прежний sync_tmdb_details.sh по папке tmdbCache)
+     *   refresh true — перезапрашивать и устаревшие (старше DETAILS_TTL_MS);
+     *           false — только добавить недостающие
+     *
+     * Запускается одна за раз: повторный вызов возвращает идущую.
+     */
+    function syncDetails({ scope = 'catalogs', refresh = false } = {}) {
+        if (syncState && syncState.running) return syncState.promise;
+
+        const state = {
+            running: true, scope, refresh,
+            startedAt: Date.now(), finishedAt: null,
+            total: 0, planned: 0, done: 0, added: 0, updated: 0, missing: 0, failed: 0,
+            error: null, promise: null
+        };
+        syncState = state;
+
+        state.promise = (async () => {
+            let list = catalogDetailIds();
+            if (scope === 'all') {
+                const seen = new Set(list.map(x => `${x.type}_${x.id}`));
+                for (const x of repos.tmdbBasic.allIds()) {
+                    const type = x.type === 'tv' ? 'tv' : 'movie';
+                    const key = `${type}_${x.id}`;
+                    if (!seen.has(key)) { seen.add(key); list.push({ type, id: String(x.id) }); }
+                }
+            }
+            state.total = list.length;
+
+            const ages = repos.tmdbDetails.ages();
+            const queue = [];
+            for (const x of list) {
+                const key = `${x.type}_${x.id}`;
+                if (!ages.has(key)) queue.push({ ...x, isNew: true });
+                else if (refresh && isDetailStale(ages.get(key))) queue.push({ ...x, isNew: false });
+            }
+            state.planned = queue.length;
+            console.log(`🔄 Синхронизация деталей TMDB (${scope}${refresh ? ', с обновлением' : ''}): ` +
+                `всего ${list.length}, к запросу ${queue.length}`);
+
+            let next = 0;
+            const lane = async () => {
+                while (next < queue.length) {
+                    const x = queue[next++];
+                    try {
+                        const r = await fetchAndSaveDetails(x.type, x.id);
+                        if (r === null) state.missing++;
+                        else if (x.isNew) state.added++;
+                        else state.updated++;
+                    } catch (e) {
+                        state.failed++;
+                    }
+                    state.done++;
+                    if (state.done % 200 === 0) {
+                        console.log(`   … детали: ${state.done}/${queue.length} (новых ${state.added}, обновлено ${state.updated}, ошибок ${state.failed})`);
+                    }
+                    // Пауза — чтобы синхронизация не забивала зеркало и не мешала
+                    // запросам от людей, идущим через те же зеркала
+                    await new Promise(resolve => setTimeout(resolve, SYNC_PAUSE_MS));
+                }
+            };
+            await Promise.all(Array.from({ length: SYNC_CONCURRENCY }, lane));
+            console.log(`✅ Детали TMDB: новых ${state.added}, обновлено ${state.updated}, ` +
+                `нет в TMDB ${state.missing}, ошибок ${state.failed}`);
+        })().catch(e => {
+            state.error = e.message;
+            console.error('❌ Синхронизация деталей TMDB:', e.message);
+        }).finally(() => {
+            state.running = false;
+            state.finishedAt = Date.now();
+        });
+        return state.promise;
+    }
+
+    function getSyncState() {
+        if (!syncState) return { running: false, never: true };
+        const { promise, ...rest } = syncState;
+        return rest;
+    }
+
+    /**
+     * Архив деталей в том же формате, что читает импорт (workers/tmdb-import.js):
+     * zip с файлами movie_123.json / tv_456.json. Собирается в воркере —
+     * сжатие тысяч записей заняло бы основной поток на секунды.
+     */
+    async function exportDetailsArchive(zipPath) {
+        return ctx.workers.tmdbImport.run({ type: 'exportZip', table: 'tmdb_details', zipPath });
+    }
+
     // ---- Кэширование TMDB данных для каталога ----
     async function cacheCatalogData(catalogName, catalogData) {
         const items = catalogData.items || [];
@@ -308,6 +531,13 @@ function createTmdbService(ctx) {
         formatTmdbItem,
         getFromCache,
         getDetailPayload,
+        getDetailEntry,
+        isDetailStale,
+        fetchAndSaveDetails,
+        refreshDetailsInBackground,
+        syncDetails,
+        getSyncState,
+        exportDetailsArchive,
         saveToCache,
         saveDetailToCache,
         downloadAndExtractCache,
