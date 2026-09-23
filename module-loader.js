@@ -54,9 +54,15 @@ class ModuleLoader {
                     res.resume();
                     return reject(new Error(`HTTP ${res.statusCode}`));
                 }
-                let data = '';
-                res.on('data', (c) => data += c);
-                res.on('end', () => resolve(data));
+                // Копим буферы, а не строку. Прежнее `data += chunk` склеивало
+                // куски по отдельности переведёнными в UTF-8, и символ,
+                // попавший на границу куска, превращался в «кракозябру»: файл
+                // приезжал длиннее оригинала, а его sha256 зависел от разбивки
+                // на куски. У модулей с русскими комментариями это случается
+                // почти всегда — они больше размера куска.
+                const chunks = [];
+                res.on('data', (c) => chunks.push(c));
+                res.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
             });
             req.on('error', reject);
             req.on('timeout', () => { req.destroy(); reject(new Error('Timeout')); });
