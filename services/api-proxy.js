@@ -35,7 +35,7 @@
  *               пути (одна и та же — всегда с одного хоста, чтобы работал
  *               HTTP-кэш), при ошибке загрузки — со следующего.
  * skipApi     — хост API диапазонов заставок и титров для клиента, так же без
- *               схемы: "tsskip.hnar.online". Клиент дописывает /v2/media.
+ *               схемы: "tsskip.torrstream.online". Клиент дописывает /v2/media.
  *
  * Клиентская часть (tmdbImages, skipApi) отдаётся телевизорам через
  * /api/client-config — смена зеркала картинок не требует выкладки фронта.
@@ -88,7 +88,7 @@ const DEFAULTS = Object.freeze({
         'proxy.vokino.pro/image',
         'nmtmdb.duckdns.org'
     ]),
-    skipApi: 'tsskip.hnar.online'
+    skipApi: 'tsskip.torrstream.online'
 });
 
 const ENV_API_KEY = process.env.TMDB_API_KEY || null;
