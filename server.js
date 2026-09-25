@@ -1,4 +1,4 @@
-const version = 'TorrStream.1.0.47';
+const version = 'TorrStream.1.0.48';
 const express = require('express');
 const cors = require('cors');
 const { spawn } = require('child_process');
@@ -436,7 +436,8 @@ async function startServer() {
     //console.log(`💡 Для доступа с других устройств в сети используйте: http://${localIp}:${PORT}`);
     moduleLoader.attach(app, {
       APP_DIR, CACHE_DIR, HLS_DIR, version,
-      activeStreams: ctx.activeStreams, formatBytes, getClientId: (req) => ctx.services.clients.getClientId(req), getLocalIpAddress: ctx.services.status.getLocalIpAddress
+      activeStreams: ctx.activeStreams, formatBytes, getClientId: (req) => ctx.services.clients.getClientId(req), getLocalIpAddress: ctx.services.status.getLocalIpAddress,
+      tmdbGet: (pathAndQuery) => ctx.services.apiProxy.tmdbGet(pathAndQuery)
     });
     startTorrServerIfExists();
     console.log(`version: ${version}`);

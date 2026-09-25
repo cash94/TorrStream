@@ -273,6 +273,10 @@ function createTmdbService(ctx) {
         return {
             ...data,
             type: type,
+            // Логотип названия для баннера главной (home.js). null — у TMDB нет;
+            // у записей, сохранённых до появления поля, его нет вовсе — клиент
+            // тогда спрашивает /api/tmdb/logo.
+            logo: pickLogo(data.images?.logos),
             title: type === 'tv' ? data.name : data.title,
             original_title: type === 'tv' ? data.original_name : data.original_title,
             release_date: type === 'tv' ? data.first_air_date : data.release_date,
@@ -333,7 +337,7 @@ function createTmdbService(ctx) {
         const run = (async () => {
             const endpoint = type === 'tv' ? 'tv' : 'movie';
             const response = await apiProxy.tmdbGet(
-                `${endpoint}/${id}?language=ru-RU&append_to_response=credits,videos,images,similar,recommendations`);
+                `${endpoint}/${id}?language=ru-RU&append_to_response=credits,videos,images,similar,recommendations&include_image_language=ru,en,null`);
             if (response.status === 404) return null;
             if (!response.ok) throw new Error(`HTTP ${response.status}`);
             const enriched = enrichDetails(await response.json(), type);
@@ -546,4 +550,34 @@ function createTmdbService(ctx) {
     };
 }
 
-module.exports = { createTmdbService };
+// ==================== Логотип названия ====================
+//
+// Баннер главной (home.js) показывает вместо текста названия логотип — картинку
+// из images.logos TMDB. Выбор один на всех: подборки, детали, /api/tmdb/logo и
+// модули берут логотип отсюда, чтобы у одного фильма он везде был одинаковым.
+const LOGO_LANGS = ['ru', 'en', null];
+
+/**
+ * Лучший логотип: язык по LOGO_LANGS (русский, английский, без языка), внутри
+ * языка — PNG раньше SVG (SVG не каждое зеркало картинок отдаёт с верным
+ * типом), затем по голосам TMDB.
+ * @returns {{file_path: string, aspect_ratio: number|null, lang: string}|null}
+ */
+function pickLogo(logos) {
+    if (!Array.isArray(logos) || !logos.length) return null;
+    for (const lang of LOGO_LANGS) {
+        const list = logos.filter(l => l && l.file_path && (l.iso_639_1 || null) === lang);
+        if (!list.length) continue;
+        list.sort((a, b) => {
+            const svgA = /\.svg$/i.test(a.file_path) ? 1 : 0;
+            const svgB = /\.svg$/i.test(b.file_path) ? 1 : 0;
+            if (svgA !== svgB) return svgA - svgB;
+            return (b.vote_average || 0) - (a.vote_average || 0) || (b.width || 0) - (a.width || 0);
+        });
+        const l = list[0];
+        return { file_path: l.file_path, aspect_ratio: l.aspect_ratio || null, lang: lang || '' };
+    }
+    return null;
+}
+
+module.exports = { createTmdbService, pickLogo };

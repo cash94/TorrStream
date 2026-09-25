@@ -315,6 +315,12 @@ class ModuleLoader {
             },
             // HTTP-хелпер (с таймаутом и обработкой ошибок)
             httpGet: (url) => this._httpGet(url),
+            // GET к TMDB через зеркала сервера (apiproxy.json): список, ключ и
+            // переключение при отказе — как у собственных маршрутов /api/tmdb/*.
+            // Путь без хоста и api_key: 'find/tt0432348?external_source=imdb_id'.
+            // Без него модули зашивали себе зеркало, и когда оно умирало,
+            // умирали вместе с ним (kinopoisk-collections и tsapi.hnar.online).
+            tmdbGet: typeof ctx.tmdbGet === 'function' ? ctx.tmdbGet : null,
             // Логгер
             log: this._createScopedConsole(name),
             // Регистрация cleanup-хуков

@@ -5,6 +5,7 @@ const { pipeline } = require('stream/promises');
 const { tmdbSearchSchema, tmdbIdSchema, tmdbSeasonSchema, tmdbPersonSchema, tmdbCollectionSchema, validate } = require('../lib/validation');
 const asyncHandler = require('../lib/async-handler.js');
 const { LRUCache } = require('../lib/lru-cache.js');
+const { pickLogo } = require('../services/tmdb.js');
 
 // ==================== Подборки главной страницы ====================
 //
@@ -35,6 +36,25 @@ const COLLECTION_ITEMS_LIMIT = 20;
 const COLLECTION_CACHE_TTL_MS = 3 * 24 * 60 * 60 * 1000;
 // Ограничен по размеру: ключ включает номер страницы из запроса
 const collectionCache = new LRUCache(200);
+
+// ==================== Логотип названия ====================
+//
+// Выбор логотипа — pickLogo в services/tmdb.js. Здесь — запрос /images и кэш:
+// подборки главной кладут логотип прямо в свои элементы (чтобы баннер знал его
+// заранее и не ходил за ним на каждую карточку), а /api/tmdb/logo остался для
+// того, чего в подборках нет: «Продолжить просмотр», старый кэш клиента.
+//
+// Кэш в памяти на неделю, «нет логотипа» — на сутки: у свежих релизов логотипы
+// появляются позже постеров.
+const LOGO_CACHE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const LOGO_MISS_TTL_MS = 24 * 60 * 60 * 1000;
+const logoCache = new LRUCache(5000, LOGO_CACHE_TTL_MS);
+// Сколько /images на подборку идёт параллельно при её сборке
+const LOGO_CONCURRENCY = 8;
+// Дольше подборку из-за логотипов не держим: клиент ждёт её 10 с
+// (HOME.FETCH_TIMEOUT_MS). Не успевшие элементы уходят без поля logo, а
+// запросы доделываются в фоне — в кэш подборки и logoCache.
+const LOGO_ATTACH_BUDGET_MS = 4000;
 
 // ==================== Фильмография актёра ====================
 //
@@ -79,6 +99,51 @@ function createTmdbRoutes(ctx) {
     // зависела от того, как клиент достучался до нашего сервера. Теперь она
     // часть адреса зеркала в конфиге. Таймаут (10 с) — там же.
     const apiProxy = ctx.services.apiProxy;
+
+    /**
+     * Логотип фильма/сериала (см. pickLogo) с кэшем. Бросает при сбое зеркала —
+     * сбой не кэшируется: не повод неделю жить без логотипа.
+     */
+    async function getLogo(type, id) {
+        const key = `${type}_${id}`;
+        const hit = logoCache.get(key);
+        if (hit && (hit.logo || Date.now() - hit.ts < LOGO_MISS_TTL_MS)) return hit.logo;
+        const endpoint = type === 'tv' ? 'tv' : 'movie';
+        const response = await apiProxy.tmdbGet(`${endpoint}/${id}/images?include_image_language=ru,en,null`);
+        let logo = null;
+        if (response.status !== 404) {
+            if (!response.ok) throw new Error(`HTTP ${response.status}`);
+            const data = await response.json();
+            logo = pickLogo(data && data.logos);
+        }
+        logoCache.set(key, { logo, ts: Date.now() });
+        return logo;
+    }
+
+    /**
+     * Логотипы в элементы подборки (item.logo). Не вышло у элемента — поля нет
+     * вовсе, и клиент спросит /api/tmdb/logo сам; null значит «логотипа нет».
+     */
+    async function attachLogos(items) {
+        let next = 0;
+        async function worker() {
+            while (next < items.length) {
+                const item = items[next++];
+                try {
+                    item.logo = await getLogo(item.media_type === 'tv' ? 'tv' : 'movie', item.id);
+                } catch (e) { /* поле не ставим — см. выше */ }
+            }
+        }
+        const workers = [];
+        for (let i = 0; i < Math.min(LOGO_CONCURRENCY, items.length); i++) workers.push(worker());
+        let timer;
+        await Promise.race([
+            Promise.all(workers),
+            new Promise(resolve => { timer = setTimeout(resolve, LOGO_ATTACH_BUDGET_MS); })
+        ]);
+        clearTimeout(timer);
+        return items;
+    }
 
     // POST /api/tmdb/cache/refresh — принудительно перекачать архивы TMDB.
     // При старте архивы не качаются, если кэш уже есть в БД.
@@ -251,6 +316,17 @@ function createTmdbRoutes(ctx) {
         } catch (error) {
             console.error('❌ Ошибка TMDB прокси (item):', error);
             res.status(500).json({ error: 'Ошибка при запросе к TMDB', details: error.message });
+        }
+    }));
+
+    // GET /api/tmdb/logo?id=603&type=movie → { success, logo: {file_path, aspect_ratio, lang} | null }
+    router.get('/tmdb/logo', validate(tmdbIdSchema, 'query'), asyncHandler(async (req, res) => {
+        const { id, type } = req.validated;
+        try {
+            res.json({ success: true, logo: await getLogo(type, id) });
+        } catch (error) {
+            console.warn(`⚠️ Логотип TMDB ${type}_${id}: ${error.message}`);
+            res.status(502).json({ success: false, error: error.message });
         }
     }));
 
@@ -501,6 +577,7 @@ function createTmdbRoutes(ctx) {
                 if (items.length >= COLLECTION_ITEMS_LIMIT) break;
             }
 
+            await attachLogos(items);
             collectionCache.set(cacheKey, { ts: Date.now(), items });
             res.json({ success: true, preset, cached: false, items });
         } catch (error) {
