@@ -14,6 +14,7 @@ class ModuleLoader {
         this.checkInterval = options.checkInterval || 30 * 60 * 1000; // 30 мин
         this.useSandbox = options.useSandbox !== false; // vm-песочница по умолчанию
         this.autoInstall = options.autoInstall !== false;
+        this.requireAdmin = options.requireAdmin || null;
 
         this.loaded = new Map();   // name → { instance, meta, routes }
         this.context = null;       // общий контекст для модулей
@@ -454,12 +455,10 @@ class ModuleLoader {
     // ==================== API УПРАВЛЕНИЯ ====================
 
     _registerManagementRoutes() {
-        const adminAuth = (req, res, next) => {
-            if (req.headers['x-admin-token'] !== 'videoloop-admin') {
-                return res.status(403).json({ error: 'Доступ запрещён' });
-            }
-            next();
-        };
+        // Только администратор сервера (services/access.js). Прежний общий
+        // x-admin-token был одинаков у всех серверов, а установка модуля —
+        // это запуск чужого кода; без проверки маршруты закрыты совсем
+        const adminAuth = this.requireAdmin || ((req, res) => res.status(403).json({ error: 'Доступ запрещён' }));
 
         // Список установленных модулей
         this.app.get('/api/modules', adminAuth, (req, res) => {

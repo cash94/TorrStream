@@ -363,7 +363,8 @@ const moduleLoader = new ModuleLoader({
   modulesDir: path.join(APP_DIR, 'modules'),
   registryUrl: 'https://cash94.github.io/registry.json',
   checkInterval: 30 * 60 * 1000,
-  useSandbox: true
+  useSandbox: true,
+  requireAdmin: ctx.middleware.requireAdmin
 });
 
 app.use(errorHandler);
