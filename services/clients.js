@@ -1,6 +1,8 @@
 const crypto = require('crypto');
 const { isValidKey } = require('../lib/validation.js');
 
+const LAST_SEEN_TOUCH_MS = 10 * 60 * 1000;
+
 function createClientsService(ctx) {
     const { clientsRegistry, dirtyClients, repos } = ctx;
 
@@ -55,7 +57,18 @@ function createClientsService(ctx) {
         else if (req.body && req.body.clientId) existingClientId = req.body.clientId;
 
         if (existingClientId) {
-            if (isValidKey(existingClientId)) return existingClientId;
+            if (isValidKey(existingClientId)) {
+                // lastSeen по явному clientId: раньше он двигался только при
+                // сохранении настроек TorrServer, и по нему нельзя было понять,
+                // жив ли клиент (services/cleanup.js чистит неактивных). Пишем
+                // отложенно и не чаще раза в 10 минут
+                const known = getClientFromCache(existingClientId);
+                if (known && (!known.lastSeen || Date.now() - known.lastSeen > LAST_SEEN_TOUCH_MS)) {
+                    known.lastSeen = Date.now();
+                    touchClient(existingClientId, known);
+                }
+                return existingClientId;
+            }
             console.warn(`⚠️ Некорректный clientId проигнорирован: ${String(existingClientId).slice(0, 50)}`);
         }
 

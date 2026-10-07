@@ -1,4 +1,4 @@
-const version = 'TorrStream.1.0.49';
+const version = 'TorrStream.1.0.50';
 const express = require('express');
 const cors = require('cors');
 const { spawn } = require('child_process');
@@ -32,7 +32,6 @@ const {
 } = require('./lib/validation.js');
 
 const { createContext } = require('./lib/context.js');
-const requireAdmin = require('./middleware/require-admin.js');
 const errorHandler = require('./middleware/error-handler.js');
 const createClientIdMiddleware = require('./middleware/client-id.js');
 const { createProbeService } = require('./services/probe.js');
@@ -44,10 +43,13 @@ const { createTimecodesService } = require('./services/timecodes.js');
 const { createMediaPrefsService } = require('./services/media-prefs.js');
 const { createSyncService } = require('./services/sync.js');
 const { createAccountsService } = require('./services/accounts.js');
+const { createAccessService } = require('./services/access.js');
+const { createCleanupService } = require('./services/cleanup.js');
 const { createTimecodeRoutes } = require('./routes/timecodes.js');
 const { createMediaPrefsRoutes } = require('./routes/media-prefs.js');
 const { createSyncRoutes } = require('./routes/sync.js');
 const { createAccountsRoutes } = require('./routes/accounts.js');
+const { createAdminRoutes } = require('./routes/admin.js');
 const { createTrafficService } = require('./services/traffic.js');
 const { createTrafficTracker } = require('./middleware/traffic-tracker.js');
 const { createTrafficRoutes } = require('./routes/traffic.js');
@@ -192,6 +194,10 @@ ctx.services.timecodes = createTimecodesService(ctx);
 ctx.services.mediaPrefs = createMediaPrefsService(ctx);
 ctx.services.sync = createSyncService(ctx);
 ctx.services.accounts = createAccountsService(ctx);
+// Вход по паролю (включается в админке) — после учёток: сессии берёт у них
+ctx.services.access = createAccessService(ctx);
+// Очистка старых таймкодов, дорожек и неактивных клиентов (30 дней)
+ctx.services.cleanup = createCleanupService(ctx);
 ctx.services.traffic = createTrafficService(ctx);
 // Адреса зеркал TMDB (apiproxy.json) — раньше tmdb, который их читает
 ctx.services.apiProxy = createApiProxyService(ctx);
@@ -205,7 +211,9 @@ ctx.services.hls = createHlsService(ctx);
 
 
 
-ctx.middleware.requireAdmin = requireAdmin;
+// Админские маршруты — по входу администратора (services/access.js); прежний
+// общий для всех серверов токен x-admin-token больше не принимается
+ctx.middleware.requireAdmin = ctx.services.access.requireAdmin;
 ctx.middleware.errorHandler = errorHandler;
 
 // ============ ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ (ПЕРЕНЕСЕНЫ В НАЧАЛО) ============
@@ -229,12 +237,15 @@ app.use(cors({
   origin: true,
   credentials: true,
   methods: 'GET, POST, PUT, DELETE, OPTIONS',
-  allowedHeaders: 'Origin, X-Requested-With, Content-Type, Accept, Range, X-Admin-Token',
+  allowedHeaders: 'Origin, X-Requested-With, Content-Type, Accept, Range, Authorization',
   exposedHeaders: 'Content-Length, Content-Range, X-Content-Duration'
 }));
 
 app.use(express.json({ limit: '1mb' }));
 app.use(createClientIdMiddleware(ctx));
+// Вход по паролю: до всех маршрутов и раздачи /hls. Выключен в админке —
+// пропускает всё, как раньше
+app.use(ctx.services.access.gate);
 app.use(compression());
 app.use('/api', createHistoryRoutes(ctx));
 app.use('/api', createClientsRoutes(ctx));
@@ -242,6 +253,7 @@ app.use('/api', createTimecodeRoutes(ctx));
 app.use('/api', createMediaPrefsRoutes(ctx));
 app.use('/api', createSyncRoutes(ctx));
 app.use('/api', createAccountsRoutes(ctx));
+app.use('/api', createAdminRoutes(ctx));
 app.use('/api', createTrafficRoutes(ctx));
 app.use('/api', createCatalogsRoutes(ctx));
 app.use('/api', createTmdbRoutes(ctx));
@@ -433,6 +445,9 @@ async function startServer() {
     // Получаем реальный IP адрес
     const localIp = ctx.services.status.getLocalIpAddress()
     console.log(`\n🚀 TorrStream запущен на порту ${PORT}`);
+    // Нет администратора — код для его создания в /potate (виден только тут)
+    ctx.services.access.refreshSetupCode();
+    ctx.services.cleanup.start();
     console.log(`🔒 Убедитесь, что порт ${PORT} открыт в брандмауэре`);
     console.log(`🌐 Адрес TorrStream в сети: http://${localIp}:${PORT}`);
     console.log(`📺 Вводить в приложении TorrStream или MSX на TV: http://${localIp}:${PORT}`);

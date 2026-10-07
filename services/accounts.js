@@ -16,6 +16,11 @@
  * Пароль хранится только хешем (scrypt с солью). Показать забытый пароль
  * нельзя, поэтому код восстановления даёт задать новый. На устройстве лежит не
  * пароль, а токен сессии; в БД — его sha256.
+ *
+ * Роли (v5): 'admin' — админка /potate и управление доступом, 'user' — сам
+ * TorrStream. Первого администратора создают в админке (adminSetup); когда
+ * включён вход по паролю (services/access.js), регистрироваться самим нельзя —
+ * учётные записи заводит администратор.
  */
 
 const crypto = require('crypto');
@@ -28,6 +33,8 @@ const PASSWORD_MAX = 128;
 // 32 символа = 5 бит на знак, 2^40 вариантов. Показывается как XXXX-XXXX.
 const RECOVERY_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const RECOVERY_LEN = 8;
+
+const ROLES = ['admin', 'user'];
 
 // scrypt: N=2^14 — ~50 мс на вход на обычном процессоре; память ~16 МБ.
 const SCRYPT = { N: 16384, r: 8, p: 1, keyLen: 64 };
@@ -180,10 +187,8 @@ function createAccountsService(ctx) {
         return token;
     }
 
-    async function register({ login, password, clientId, ip, userAgent }) {
-        validateLogin(login);
-        validatePassword(password);
-        checkLimit(registrations, ip);
+    /** Новая учётка: { user, recoveryCode }. Логин и пароль уже проверены. */
+    async function createUserRecord(login, password, role) {
         const loginLc = login.toLowerCase();
         if (repos.users.byLogin(loginLc)) {
             throw new AccountError('login_taken', 'Этот логин уже занят', 409);
@@ -203,7 +208,7 @@ function createAccountsService(ctx) {
             userId = repos.users.create({
                 login, loginLc, passwordHash,
                 recoveryHash: sha256(normalizeRecoveryCode(recoveryCode)),
-                dataId
+                dataId, role: role || 'user'
             });
             // null — UNIQUE: либо логин заняли за время хеширования, либо код
             if (userId === null && repos.users.byLogin(loginLc)) {
@@ -211,8 +216,24 @@ function createAccountsService(ctx) {
             }
         }
         if (userId === null) throw new AccountError('internal', 'Не удалось создать учётную запись', 500);
+        return { user: repos.users.byId(userId), recoveryCode };
+    }
 
-        const user = repos.users.byId(userId);
+    /** Включён вход по паролю — регистрироваться самим нельзя. */
+    function registrationOpen() {
+        const access = ctx.services.access;
+        return !(access && access.settings().authEnabled);
+    }
+
+    async function register({ login, password, clientId, ip, userAgent }) {
+        if (!registrationOpen()) {
+            throw new AccountError('registration_closed', 'Регистрация закрыта: учётные записи создаёт администратор', 403);
+        }
+        validateLogin(login);
+        validatePassword(password);
+        checkLimit(registrations, ip);
+        const { user, recoveryCode } = await createUserRecord(login, password, 'user');
+        const dataId = user.data_id;
         bringDeviceData(clientId, dataId);
         const token = openSession(user, userAgent);
         console.log(`👤 Зарегистрирован пользователь ${login}`);
@@ -232,17 +253,92 @@ function createAccountsService(ctx) {
 
         bringDeviceData(clientId, user.data_id);
         const token = openSession(user, userAgent);
-        return { token, login: user.login, dataId: user.data_id };
+        return { token, login: user.login, dataId: user.data_id, role: user.role || 'user' };
     }
 
-    /** Проверка токена при старте приложения. null — сессии нет (вышли, сменили пароль). */
+    /**
+     * Проверка токена: при старте приложения и на каждом защищённом запросе
+     * (services/access.js). null — сессии нет (вышли, сменили пароль, удалили).
+     */
     function me(token) {
-        if (!token) return null;
+        if (!token || !/^[a-f0-9]{64}$/i.test(String(token))) return null;
         const hash = sha256(String(token));
         const s = repos.sessions.get(hash);
         if (!s) return null;
         if (!s.lastSeen || Date.now() - s.lastSeen > SESSION_TOUCH_MS) repos.sessions.touch(hash);
-        return { login: s.login, dataId: s.dataId };
+        return { userId: s.userId, login: s.login, dataId: s.dataId, role: s.role };
+    }
+
+    // ------------------------------------------------------------ админка
+
+    function hasAdmin() {
+        return repos.users.countAdmins() > 0;
+    }
+
+    /**
+     * Первый администратор. Только пока администратора нет; не с самого
+     * сервера и не из домашней сети — ещё и по коду из журнала сервера
+     * (services/access.js): иначе на открытом сервере его мог бы занять
+     * первый, кто откроет /potate.
+     */
+    async function adminSetup({ login, password, ip, userAgent }) {
+        if (hasAdmin()) throw new AccountError('admin_exists', 'Администратор уже создан — войдите', 409);
+        validateLogin(login);
+        validatePassword(password);
+        checkLimit(attempts, ip);
+        const { user, recoveryCode } = await createUserRecord(login, password, 'admin');
+        const token = openSession(user, userAgent);
+        console.log(`👑 Создан администратор ${user.login}`);
+        return { token, login: user.login, role: 'admin', dataId: user.data_id, recoveryCode };
+    }
+
+    function listUsers() {
+        return { users: repos.users.list() };
+    }
+
+    function checkRole(role) {
+        if (ROLES.indexOf(role) === -1) throw new AccountError('bad_role', 'Роль: admin или user');
+    }
+
+    async function adminCreateUser({ login, password, role }) {
+        validateLogin(login);
+        validatePassword(password);
+        checkRole(role || 'user');
+        const { user, recoveryCode } = await createUserRecord(login, password, role || 'user');
+        console.log(`👤 Администратор создал пользователя ${user.login} (${user.role})`);
+        return { userId: user.user_id, login: user.login, role: user.role, recoveryCode };
+    }
+
+    /** Роль и/или новый пароль. Последнего администратора понизить нельзя. */
+    async function adminUpdateUser(userId, { role, password }) {
+        const user = repos.users.byId(userId);
+        if (!user) throw new AccountError('not_found', 'Пользователь не найден', 404);
+        if (role !== undefined) {
+            checkRole(role);
+            if (user.role === 'admin' && role !== 'admin' && repos.users.countAdmins() <= 1) {
+                throw new AccountError('last_admin', 'Это единственный администратор — его роль не изменить', 409);
+            }
+            repos.users.setRole(userId, role);
+        }
+        if (password !== undefined) {
+            validatePassword(password);
+            repos.users.setPassword(userId, await hashPassword(password));
+            // Новый пароль — старые входы этого пользователя закрываются
+            repos.sessions.deleteByUser(userId);
+        }
+        return { userId, login: user.login, role: role !== undefined ? role : user.role };
+    }
+
+    function adminDeleteUser(userId, actingUserId) {
+        const user = repos.users.byId(userId);
+        if (!user) throw new AccountError('not_found', 'Пользователь не найден', 404);
+        if (userId === actingUserId) throw new AccountError('self_delete', 'Нельзя удалить самого себя', 409);
+        if (user.role === 'admin' && repos.users.countAdmins() <= 1) {
+            throw new AccountError('last_admin', 'Это единственный администратор — его нельзя удалить', 409);
+        }
+        repos.users.delete(userId);
+        console.log(`🗑️ Удалён пользователь ${user.login}`);
+        return { userId };
     }
 
     function logout(token) {
@@ -286,6 +382,13 @@ function createAccountsService(ctx) {
         logout,
         recoverCheck,
         recoverReset,
+        registrationOpen,
+        hasAdmin,
+        adminSetup,
+        listUsers,
+        adminCreateUser,
+        adminUpdateUser,
+        adminDeleteUser,
         stop() { clearInterval(purgeInterval); }
     };
 }

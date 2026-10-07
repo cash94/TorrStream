@@ -22,11 +22,16 @@ function bearer(req) {
 function createAccountsRoutes(ctx) {
     const router = Router();
     const accounts = ctx.services.accounts;
+    const access = ctx.services.access;
 
     // Ошибки сервиса — в ответ с их статусом; остальное — 500 без подробностей.
+    // Ответ с токеном сессии ставит ещё и cookie ts_auth: с ней проходят
+    // запросы страницы, воркеров и видео, когда включён вход (services/access.js)
     const handle = (fn) => async (req, res) => {
         try {
-            res.json(Object.assign({ success: true }, await fn(req)));
+            const data = await fn(req);
+            if (data && data.token && access) access.setSessionCookie(req, res, data.token);
+            res.json(Object.assign({ success: true }, data));
         } catch (e) {
             if (e instanceof AccountError) {
                 if (e.retryAfter) res.set('Retry-After', String(e.retryAfter));
@@ -48,15 +53,20 @@ function createAccountsRoutes(ctx) {
         accounts.login(Object.assign({}, req.validated, meta(req)))));
 
     // GET /api/account/me  (Authorization: Bearer)
+    // Токен из заголовка или cookie. Действующий — обновляет cookie: так её
+    // получают устройства, вошедшие ещё до появления входа на сервер
     router.get('/account/me', (req, res) => {
-        const s = accounts.me(bearer(req));
+        const token = bearer(req) || (access && access.tokenFrom(req));
+        const s = accounts.me(token);
         if (!s) return res.status(401).json({ success: false, error: 'Сессия недействительна' });
-        res.json({ success: true, login: s.login, dataId: s.dataId });
+        if (access) access.setSessionCookie(req, res, token);
+        res.json({ success: true, login: s.login, dataId: s.dataId, role: s.role });
     });
 
     // POST /api/account/logout  (Authorization: Bearer)
     router.post('/account/logout', (req, res) => {
-        accounts.logout(bearer(req));
+        accounts.logout(bearer(req) || (access && access.tokenFrom(req)));
+        if (access) access.clearSessionCookie(req, res);
         res.json({ success: true });
     });
 

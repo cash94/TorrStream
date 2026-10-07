@@ -81,6 +81,21 @@ function createProxyRoutes(ctx) {
     // этого правки разметки (новые экраны, пункты настроек) при локальной
     // отладке не было видно — страница всё равно приезжала с GitHub.
     router.get('/', asyncHandler(async (req, res) => {
+        // Включён вход по паролю (services/access.js), а запрос без входа и не
+        // «свой» — вместо приложения страница входа. После входа сервер ставит
+        // cookie, страница перезагружается и получает уже приложение
+        const access = ctx.services.access;
+        if (access && !access.allowed(req)) {
+            res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+            res.setHeader('Content-Type', 'text/html; charset=utf-8');
+            if (req.query.local === '1') {
+                const ok = await sendLocalFile(res, path.join(publicDir, 'login.html'));
+                if (!ok && !res.headersSent) res.status(404).send('нет public/login.html');
+                return;
+            }
+            await sendMirrorOrLocal(res, 'https://cash94.github.io/msx/login.html', path.join(publicDir, 'login.html'), 'text/html; charset=utf-8');
+            return;
+        }
         if (req.query.local === '1') {
             res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
             res.setHeader('Content-Type', 'text/html; charset=utf-8');
@@ -149,13 +164,17 @@ function createProxyRoutes(ctx) {
     }));
 
     // GET /potate
+    // ?local=1 — локальная public/potate.html (отладка, как у «/»); зеркало
+    // недоступно — тоже она, а не главная страница приложения
     router.get('/potate', asyncHandler(async (req, res) => {
-        try {
-            const html = await fetchMirror('https://cash94.github.io/msx/potate.html');
-            res.send(html);
-        } catch (error) {
-            await sendLocalFile(res, path.join(publicDir, 'index.html'));
+        res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+        res.setHeader('Content-Type', 'text/html; charset=utf-8');
+        if (req.query.local === '1') {
+            const ok = await sendLocalFile(res, path.join(publicDir, 'potate.html'));
+            if (!ok && !res.headersSent) res.status(404).send('нет public/potate.html');
+            return;
         }
+        await sendMirrorOrLocal(res, 'https://cash94.github.io/msx/potate.html', path.join(publicDir, 'potate.html'), 'text/html; charset=utf-8');
     }));
 
     // GET /api/version
