@@ -9,6 +9,8 @@ const { INPUT_PROTOCOLS, isAllowedInputUrl } = require('../lib/ffprobe.js');
 function createHlsService(ctx) {
     const { activeStreams, newStream, operationQueue, config } = ctx;
     const { HLS_DIR } = ctx;
+    // Память + диск (lib/hls-store.js): все чтения и удаления — через него
+    const store = ctx.hlsStore;
     const { FFMPEG_PATH } = config;
     const { isWindows } = config;
     const probes = ctx.services.probe;
@@ -343,10 +345,10 @@ function createHlsService(ctx) {
         };
     }
 
-    async function getTargetDurationFromPlaylist(playlistPath) {
+    async function getTargetDurationFromPlaylist(playlistRel) {
         try {
-            const content = await fs.promises.readFile(playlistPath, 'utf8');
-            const match = content.match(/#EXT-X-TARGETDURATION:(\d+)/);
+            const buf = await store.read(playlistRel);
+            const match = buf && buf.toString('utf8').match(/#EXT-X-TARGETDURATION:(\d+)/);
             if (match) return parseInt(match[1], 10);
         } catch (e) { }
         return 10;
@@ -403,12 +405,11 @@ function createHlsService(ctx) {
     }
 
     // ============ PROCESS / CLEANUP / QUEUE ============
+    /** Удалить папку потока (абсолютный путь внутри HLS_DIR) — в памяти и на диске */
     function cleanupStreamDir(streamId, outputDir) {
-        return new Promise((resolve) => {
-            if (fs.existsSync(outputDir)) {
-                fs.rm(outputDir, { recursive: true, force: true }, () => resolve());
-            } else resolve();
-        });
+        const rel = store.relOf(outputDir);
+        if (rel) return store.removeDir(rel);
+        return fs.promises.rm(outputDir, { recursive: true, force: true }).catch(() => { });
     }
 
     function killFfmpegProcess(proc, streamId) {
@@ -456,7 +457,7 @@ function createHlsService(ctx) {
         killFfmpegProcess(stream.process, stream.id).catch(() => { });
         if (!stream.outputDir) return;
         setTimeout(() => {
-            fs.rm(stream.outputDir, { recursive: true, force: true }, () => { });
+            cleanupStreamDir(stream.id, stream.outputDir);
         }, delayMs).unref?.();
     }
 
@@ -471,8 +472,11 @@ function createHlsService(ctx) {
         });
         const queueWrapper = result.catch(() => { });
         operationQueue.set(streamId, queueWrapper);
-        // Очистка Map после завершения (исправление утечки)
-        result.finally(() => {
+        // Очистка Map после завершения (исправление утечки). Именно на
+        // queueWrapper, а не на result: result.finally() — новый промис,
+        // который отклоняется вместе с result, и без обработчика такой отказ
+        // ронял весь процесс (перемотка уже удалённого потока клала сервер)
+        queueWrapper.then(() => {
             if (operationQueue.get(streamId) === queueWrapper) {
                 operationQueue.delete(streamId);
             }
@@ -484,14 +488,6 @@ function createHlsService(ctx) {
     async function createHLSStream(inputUrl, streamId, startTime = null, torrServerUrl = null, audioTrack = null, isSeek = false, multiChannel = false, duration = null, clientId, subTrack = null, masterMeta = null, dv = false, generation = 0) {
         newStream.set(streamId, true);
 
-        // YouTube redirect
-        const youtubeRegex = /(youtube.com|youtu.be)/i;
-        if (youtubeRegex.test(inputUrl)) {
-            const ytdlpAvailable = await ctx.services.binaries.checkYtDlp();
-            if (!ytdlpAvailable) throw new Error('yt-dlp не установлен для обработки YouTube ссылок');
-            return await ctx.services.youtube.createYoutubeHLSStream(inputUrl, streamId, startTime, 'best');
-        }
-
         if (!isAllowedInputUrl(inputUrl)) {
             newStream.delete(streamId);
             throw new Error('Недопустимый протокол входного URL');
@@ -502,10 +498,16 @@ function createHlsService(ctx) {
         // сегмент, и плеер не ловит 404 на переключении.
         const rootDir = path.join(HLS_DIR, streamId);
         const outputDir = path.join(rootDir, `g${generation}`);
-        const urlPrefix = `/hls/${streamId}/g${generation}`;
+        const outRel = `${streamId}/g${generation}`;
+        const urlPrefix = `/hls/${outRel}`;
         const playlistPath = path.join(outputDir, 'stream_main.m3u8');
+        const playlistRel = `${outRel}/stream_main.m3u8`;
         const initPath = path.join(outputDir, 'init.mp4');
-        const segmentPath = path.join(outputDir, 'segment%d.mp4');
+        // Есть приёмник — ffmpeg шлёт файлы ему (PUT), сервер держит их в
+        // памяти; нет — пишет в папку, как раньше
+        const ingestBase = store.ingestBase;
+        const outBase = ingestBase ? `${ingestBase}/${outRel}` : outputDir;
+        const segmentPath = ingestBase ? `${outBase}/segment%d.mp4` : path.join(outputDir, 'segment%d.mp4');
         let masterContent = masterMeta;
 
         // Одна проба на запуск: и раскладка дорожек, и master-плейлист
@@ -515,7 +517,8 @@ function createHlsService(ctx) {
         const dirSetupPromise = (async () => {
             // Новый поток (не перемотка) начинает с чистой папки потока
             if (!isSeek) await cleanupStreamDir(streamId, rootDir).catch(() => { });
-            await fs.promises.mkdir(outputDir, { recursive: true });
+            store.openDir(outRel);
+            if (!ingestBase) await fs.promises.mkdir(outputDir, { recursive: true });
         })();
 
         const [_, audioMapping, probe, canStripDovi] = await Promise.all([
@@ -556,22 +559,30 @@ function createHlsService(ctx) {
             '-hls_fmp4_init_filename', 'init.mp4', '-start_number', '0',
             '-hls_segment_filename', segmentPath, '-hls_playlist_type', 'event',
             '-hls_list_size', '0', '-hls_flags', 'discont_start+append_list+omit_endlist',
-            '-hls_segment_options', 'movflags=+empty_moov+default_base_moof+skip_trailer+omit_tfhd_offset+frag_discont',
-            '-master_pl_name', 'master.m3u8'
+            '-hls_segment_options', 'movflags=+empty_moov+default_base_moof+skip_trailer+omit_tfhd_offset+frag_discont'
         );
+        if (ingestBase) {
+            // master.m3u8 пишет сервер сам (ниже) — свой ffmpeg не шлёт: его
+            // PUT мог прийти позже и затереть наш. Одно соединение на все файлы
+            // вместо нового на каждый; сбой записи не роняет поток
+            ffmpegArgs.push('-method', 'PUT', '-http_persistent', '1', '-ignore_io_errors', '1');
+        } else {
+            ffmpegArgs.push('-master_pl_name', 'master.m3u8');
+        }
         if (subTrack !== null) {
             ffmpegArgs.push('-var_stream_map', 'v:0,a:0,s:0,name:main');
         } else {
             ffmpegArgs.push('-var_stream_map', 'v:0,a:0,name:main');
         }
-        ffmpegArgs.push(path.join(outputDir, 'stream_%v.m3u8'));
+        ffmpegArgs.push(ingestBase ? `${outBase}/stream_%v.m3u8` : path.join(outputDir, 'stream_%v.m3u8'));
 
         return new Promise((resolve, reject) => {
             const bin = fs.existsSync(FFMPEG_PATH) ? FFMPEG_PATH : 'ffmpeg';
-            const ffmpeg = spawn(bin, ffmpegArgs, { cwd: outputDir });
+            // С приёмником папки поколения на диске может не быть
+            const ffmpeg = spawn(bin, ffmpegArgs, { cwd: ingestBase ? HLS_DIR : outputDir });
             // Неудачный запуск не должен оставлять после себя папку поколения
             const failed = (err) => {
-                fs.rm(outputDir, { recursive: true, force: true }, () => { });
+                store.removeDir(outRel);
                 reject(err);
             };
             let playlistCreated = false;
@@ -618,19 +629,20 @@ function createHlsService(ctx) {
 
                 if (playlistCreated || playlistChecking) return;
                 playlistChecking = true;
-                const exists = await fs.promises.access(playlistPath).then(() => true, () => false);
+                const exists = await store.exists(playlistRel);
                 playlistChecking = false;
                 if (exists && !playlistCreated) {
                     playlistCreated = true;
                     newStream.delete(streamId);
                     clearTimeout(processTimeout);
 
-                    const targetDuration = await getTargetDurationFromPlaylist(playlistPath);
+                    const targetDuration = await getTargetDurationFromPlaylist(playlistRel);
                     const BUFFER_TOTAL = 100, BUFFER_PLAYER = 50;
                     const maxSegments = Math.ceil(BUFFER_TOTAL / targetDuration);
                     const minSegments = Math.ceil(BUFFER_PLAYER / targetDuration);
 
                     const masterPlaylistPath = path.join(outputDir, 'master.m3u8');
+                    const masterRel = `${outRel}/master.m3u8`;
                     try {
                         const isAudioCopy = audioMapping.codecArgs.includes('copy');
                         const audioMode = isAudioCopy ? 'copy' : 'aac';
@@ -639,17 +651,17 @@ function createHlsService(ctx) {
                         if (!masterContent) {
                             masterContent = buildMasterPlaylist(probe, 'stream_main.m3u8', audioMode, label, subTrack !== null, dvPlan);
                         }
-                        await fs.promises.writeFile(masterPlaylistPath, masterContent);
+                        await store.write(masterRel, masterContent);
                     } catch (e) {
                         try {
-                            await fs.promises.writeFile(masterPlaylistPath,
+                            await store.write(masterRel,
                                 `#EXTM3U\n#EXT-X-VERSION:6\n#EXT-X-STREAM-INF:BANDWIDTH=2500000,CODECS="avc1.640028,mp4a.40.2",RESOLUTION=1920x1080\nstream_main.m3u8\n`);
                         } catch (_) { }
                     }
 
                     const streamInfo = {
                         id: streamId, process: ffmpeg, url: inputUrl, outputDir, rootDir,
-                        generation, urlPrefix, playlistPath,
+                        generation, urlPrefix, playlistPath, outRel, inMemory: !!ingestBase,
                         masterPlaylistPath, initPath, startTime: Date.now(), lastActivity: Date.now(),
                         clients: new Set(), clientId, duration: adjustedDuration, originalDuration: duration,
                         seekOffset: startTime || 0, audioTrack: audioMapping.selectedTrack,
@@ -701,7 +713,7 @@ function createHlsService(ctx) {
             if (now - lastActivity > 40 * 1000) {
                 if (stream.process) killFfmpegProcess(stream.process, streamId);
                 const dir = stream.rootDir || stream.outputDir;
-                if (dir) fs.rm(dir, { recursive: true, force: true }, () => { });
+                if (dir) cleanupStreamDir(streamId, dir);
                 activeStreams.delete(streamId);
             }
         }
@@ -709,24 +721,19 @@ function createHlsService(ctx) {
 
     const cleanupOrphanInterval = setInterval(async () => {
         const now = Date.now();
-        let entries;
-        try {
-            entries = await fs.promises.readdir(HLS_DIR, { withFileTypes: true });
-        } catch (e) { return; }
-        for (const entry of entries) {
-            if (!entry.isDirectory()) continue;
-            const file = entry.name;
-            const filePath = path.join(HLS_DIR, file);
+        // Потоки и в памяти, и на диске
+        const names = await store.topLevel().catch(() => []);
+        for (const file of names) {
             const stream = activeStreams.get(file);
             const isCreating = newStream.has(file);
             if (!stream && !isCreating) {
-                fs.rm(filePath, { recursive: true, force: true }, () => { });
+                store.removeDir(file);
             } else if (stream) {
                 const lastActivity = stream.lastActivity || stream.startTime;
                 if (now - lastActivity > 40 * 1000) {
                     if (stream.process) killFfmpegProcess(stream.process, file);
                     activeStreams.delete(file);
-                    fs.rm(filePath, { recursive: true, force: true }, () => { });
+                    store.removeDir(file);
                 }
             }
         }

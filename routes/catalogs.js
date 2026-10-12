@@ -106,18 +106,26 @@ function createCatalogsRoutes(ctx) {
         if (!catalogs.CATALOG_SOURCES[name]) {
             return res.status(404).json({ success: false, error: 'Каталог не найден' });
         }
+        // force — только администратору (кнопка «Обновить» в админке): у
+        // остальных повтор чаще раза в 15 минут не качает каталог заново
+        const wantsForce = req.query.force === '1' || (req.body && req.body.force === true);
+        const s = wantsForce && ctx.services.access ? ctx.services.access.session(req) : null;
+        const force = !!(s && s.role === 'admin');
         try {
-            const { changed } = await catalogs.updateOne(name);
+            const { changed, skipped, retryInSec } = await catalogs.requestUpdate(name, { force });
             if (changed) cacheTmdbInBackground([name]);
-            res.json({ success: true, changed, message: `Каталог ${name} успешно обновлен` });
+            res.json(skipped
+                ? { success: true, changed: false, skipped: true, retryInSec, message: `Каталог ${name} недавно проверялся` }
+                : { success: true, changed, message: `Каталог ${name} успешно обновлен` });
         } catch (error) {
             console.error(`Ошибка обновления каталога ${name}:`, error.message);
             res.status(500).json({ success: false, error: error.message });
         }
     }));
 
-    // POST /api/catalogs/update-all
-    router.post('/catalogs/update-all', asyncHandler(async (req, res) => {
+    // POST /api/catalogs/update-all — только админка: перезагрузка всех
+    // каталогов разом, открытой её оставлять нельзя
+    router.post('/catalogs/update-all', ctx.middleware.requireAdmin, asyncHandler(async (req, res) => {
         try {
             const results = await catalogs.updateAll();
             cacheTmdbInBackground(results.changed);

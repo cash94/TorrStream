@@ -51,7 +51,6 @@ function createStatusRoutes(ctx) {
                 duration: stream.duration,
                 seekOffset: stream.seekOffset,
                 clients: stream.clients.size,
-                isYoutube: stream.isYoutube || false,
                 isPaused: stream.isPaused || false
             }))
         };
@@ -86,6 +85,16 @@ function createStatusRoutes(ctx) {
                 // Каталоги лежат в БД (таблица catalogs)
                 catalog: { path: config.DB_PATH, ...stats.catalog },
                 hls: { path: ctx.HLS_DIR, ...stats.hls },
+                // Сегменты в памяти процесса (lib/hls-store.js) — в итог диска не входят
+                hlsRam: ctx.hlsStore ? (() => {
+                    const st = ctx.hlsStore.stats();
+                    const mb = (b) => (b / 1048576).toFixed(b < 10485760 ? 1 : 0) + ' MB';
+                    return {
+                        path: 'Память: кэш HLS', size: st.memBytes, fileCount: st.memFiles,
+                        limit: st.limitBytes, ingest: st.ingest,
+                        sizeFormatted: `${mb(st.memBytes)} из ${st.limitBytes ? mb(st.limitBytes) : '—'}`
+                    };
+                })() : undefined,
                 cache: { path: config.CACHE_DIR, ...stats.cache },
                 // Шесть разделов ниже переехали в БД. Ключи и fileCount на
                 // месте, чтобы не ломать внешнюю админку, а path и size убраны:
@@ -105,7 +114,6 @@ function createStatusRoutes(ctx) {
             clients: clientsInfo,
             diagnostics: {
                 ffmpegAvailable: await binaries.checkFfmpeg(),
-                ytdlpAvailable: await binaries.checkYtDlp(),
                 activeStreamsCount: activeStreams.size,
                 totalCatalogsLoaded: Object.keys(CATALOG_SOURCES).filter(name =>
                     catalogs.getEntry(name)).length,

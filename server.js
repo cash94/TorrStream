@@ -1,4 +1,4 @@
-const version = 'TorrStream.1.0.50';
+const version = 'TorrStream.1.0.51';
 const express = require('express');
 const cors = require('cors');
 const { spawn } = require('child_process');
@@ -27,8 +27,7 @@ const {
   hlsStreamSchema,
   hlsSeekSchema,
   streamPauseResumeSchema,
-  fileInfoSchema,
-  youtubeStreamSchema
+  fileInfoSchema
 } = require('./lib/validation.js');
 
 const { createContext } = require('./lib/context.js');
@@ -58,7 +57,9 @@ const { createTmdbService } = require('./services/tmdb.js');
 const { createCatalogsService } = require('./services/catalogs.js');
 const { createCatalogsRoutes } = require('./routes/catalogs.js');
 const { createTmdbRoutes } = require('./routes/tmdb.js');
+const { createTrailerRoutes } = require('./routes/trailers.js');
 const { createBinariesService } = require('./services/binaries.js');
+const { createHlsStore, resolveLimitMb } = require('./lib/hls-store.js');
 const { createStatusService } = require('./services/status.js');
 const { createStatusRoutes } = require('./routes/status.js');
 const { createFileInfoService } = require('./services/file-info.js');
@@ -69,9 +70,7 @@ const { createProxyRoutes } = require('./routes/proxy.js');
 const { resolvePublicDir } = require('./lib/public-dir.js');
 const { createMsxRoutes } = require('./routes/msx.js');
 const { createHlsService } = require('./services/hls.js');
-const { createYoutubeService } = require('./services/youtube.js');
 const { createHlsRoutes } = require('./routes/hls.js');
-const { createYoutubeRoutes } = require('./routes/youtube.js');
 
 
 // Пулы воркеров, кэши и общее состояние живут в ctx (lib/context.js).
@@ -87,7 +86,7 @@ const { isWindows, isMac } = config;
 
 console.log(`🖥️  Платформа: ${isWindows ? 'Windows' : (isMac ? 'macOS' : 'Linux/Unix')}`);
 
-const { FFMPEG_PATH, FFPROBE_PATH, PSSUSPEND_PATH, YT_DLP_PATH } = config;
+const { FFMPEG_PATH, FFPROBE_PATH, PSSUSPEND_PATH } = config;
 
 if (isWindows && PSSUSPEND_PATH) {
   windowsPause.setPath(PSSUSPEND_PATH);
@@ -185,6 +184,9 @@ if (!fs.existsSync(HLS_DIR)) fs.mkdirSync(HLS_DIR, { recursive: true });
 // ---- Контекст и сервисы ----
 const ctx = createContext();
 ctx.HLS_DIR = HLS_DIR;
+// Сегменты HLS — в памяти процесса, при нехватке места — в HLS_DIR (см.
+// lib/hls-store.js). Размер: HLS_RAM_MB, иначе настройка админки, иначе авто
+ctx.hlsStore = createHlsStore({ dir: HLS_DIR, limitBytes: hlsRamLimitMb() * 1048576 });
 ctx.version = version;
 // Проба нужна и file-info, и hls — создаётся раньше них
 ctx.services.probe = createProbeService(ctx);
@@ -206,7 +208,6 @@ ctx.services.catalogs = createCatalogsService(ctx);
 ctx.services.binaries = createBinariesService(ctx);
 ctx.services.status = createStatusService(ctx);
 ctx.services.fileInfo = createFileInfoService(ctx);
-ctx.services.youtube = createYoutubeService(ctx);
 ctx.services.hls = createHlsService(ctx);
 
 
@@ -257,6 +258,7 @@ app.use('/api', createAdminRoutes(ctx));
 app.use('/api', createTrafficRoutes(ctx));
 app.use('/api', createCatalogsRoutes(ctx));
 app.use('/api', createTmdbRoutes(ctx));
+app.use('/api', createTrailerRoutes(ctx));
 app.use(createStatusRoutes(ctx));
 app.use('/api', createFileInfoRoutes(ctx));
 app.use('/api', createApiProxyRoutes(ctx));
@@ -264,13 +266,13 @@ app.use('/api/speedtest', createSpeedtestRoutes(ctx));
 app.use(createMsxRoutes(ctx));
 app.use(createProxyRoutes(ctx));
 app.use('/', createHlsRoutes(ctx));
-app.use('/', createYoutubeRoutes(ctx));
 // Путь считается, а не берётся относительным: относительный 'public' разрешался
 // от рабочего каталога процесса, и стоило запустить сервер из другого места
 // (автозапуск, служба, ярлык) — раздача отваливалась. См. lib/public-dir.js.
 app.use(express.static(resolvePublicDir()));
 app.use('/hls', createTrafficTracker(ctx));
 
+app.use('/hls', ctx.hlsStore.serve);
 app.use('/hls', express.static(HLS_DIR));
 
 
@@ -369,7 +371,20 @@ const moduleLoader = new ModuleLoader({
 
 app.use(errorHandler);
 
+/** Лимит кэша HLS в памяти, МБ: переменная HLS_RAM_MB, затем админка, затем авто */
+function hlsRamLimitMb() {
+  const setting = process.env.HLS_RAM_MB !== undefined ? process.env.HLS_RAM_MB : ctx.repos.meta.get('hls_ram_mb');
+  return resolveLimitMb(setting, require('os').totalmem());
+}
+ctx.hlsRamLimitMb = hlsRamLimitMb;
+
 async function startServer() {
+  // Приёмник сегментов от ffmpeg — до первого потока
+  const ingest = await ctx.hlsStore.startIngest();
+  const ramMb = ctx.hlsStore.limitBytes / 1048576;
+  if (ingest && ramMb > 0) console.log(`⚡ HLS: кэш в памяти до ${ramMb} МБ, сверх него — ${HLS_DIR}`);
+  else console.log(`💾 HLS: кэш в памяти выключен, сегменты пишутся в ${HLS_DIR}`);
+
   // Миграция старых JSON-каталогов в БД. Идемпотентна: после успешного импорта
   // каталогов уже нет, и шаг просто пропускается. Обязательно до
   // catalogs.initialize() — тот запускает фоновую загрузку TMDB-архивов,
@@ -380,7 +395,7 @@ async function startServer() {
     console.error('❌ Миграция JSON → SQLite не удалась:', e.message);
   }
 
-  // Конфиг зеркал качается параллельно с проверкой ffmpeg/yt-dlp, а ждём его
+  // Конфиг зеркал качается параллельно с проверкой ffmpeg, а ждём его
   // только перед catalogs.initialize(): тот может сразу пойти за архивом
   // деталей TMDB, и адрес архива к этому моменту должен быть уже из конфига.
   // load() не бросает и ограничен 5 с — старт он не сорвёт.
@@ -402,28 +417,6 @@ async function startServer() {
     }
   } else {
     console.log('✅ FFmpeg найден');
-  }
-
-  console.log('🔍 Проверка yt-dlp...');
-  const ytdlpAvailable = await ctx.services.binaries.checkYtDlp()
-  if (!ytdlpAvailable) {
-    console.log('\n⚠️  yt-dlp не найден!');
-    console.log('📥 Установите yt-dlp:');
-    if (isWindows) {
-      console.log('  1. Скачайте yt-dlp.exe с https://github.com/yt-dlp/yt-dlp/releases');
-      console.log(`  2. Поместите в папку: ${path.dirname(FFMPEG_PATH)}`);
-    } else if (isMac) {
-      console.log('  brew install yt-dlp');
-      console.log('  или скачайте с https://github.com/yt-dlp/yt-dlp/releases');
-      console.log(`  и поместите в папку: ${path.dirname(FFMPEG_PATH)}`);
-    } else {
-      console.log('  sudo curl -L https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp -o /usr/local/bin/yt-dlp');
-      console.log('  sudo chmod a+rx /usr/local/bin/yt-dlp');
-      console.log('  или поместите в папку /opt/Vidaa/ffmpeg/');
-    }
-    console.log('  YouTube функции будут недоступны до установки yt-dlp');
-  } else {
-    console.log('✅ yt-dlp найден');
   }
 
   await apiProxyReady;

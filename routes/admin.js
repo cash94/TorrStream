@@ -1,5 +1,7 @@
 const { Router } = require('express');
+const os = require('os');
 const { AccountError } = require('../services/accounts.js');
+const { autoLimitMb } = require('../lib/hls-store.js');
 
 /** IP клиента для лимита попыток — так же, как в routes/accounts.js. */
 function clientIp(req) {
@@ -123,6 +125,43 @@ function createAdminRoutes(ctx) {
         if (typeof b.authEnabled === 'boolean') patch.authEnabled = b.authEnabled;
         if (typeof b.allowLan === 'boolean') patch.allowLan = b.allowLan;
         return access.setSettings(patch);
+    }));
+
+    // GET /api/admin/hls-cache — кэш HLS в памяти: настройка, лимит, занято
+    // POST { mb: 'auto' | число МБ (0 — выключить) }
+    const hlsCacheState = () => {
+        const st = ctx.hlsStore.stats();
+        const MB = 1048576;
+        return {
+            setting: ctx.repos.meta.get('hls_ram_mb') || 'auto',
+            // Задано переменной окружения HLS_RAM_MB — настройка админки не действует
+            envOverride: process.env.HLS_RAM_MB !== undefined,
+            limitMb: Math.round(st.limitBytes / MB),
+            autoMb: autoLimitMb(os.totalmem()),
+            totalMemMb: Math.round(os.totalmem() / MB),
+            usedBytes: st.memBytes,
+            files: st.memFiles,
+            ingest: st.ingest,
+            diskDir: ctx.HLS_DIR
+        };
+    };
+    router.get('/admin/hls-cache', requireAdmin, handle(() => hlsCacheState()));
+    router.post('/admin/hls-cache', requireAdmin, handle((req) => {
+        const v = (req.body || {}).mb;
+        let setting;
+        if (v === 'auto' || v === '' || v == null) setting = 'auto';
+        else {
+            const n = Math.floor(Number(v));
+            if (!isFinite(n) || n < 0 || n > 262144) {
+                throw new AccountError('bad_value', 'Размер — число мегабайт от 0 до 262144 или «auto»', 400);
+            }
+            setting = String(n);
+        }
+        ctx.repos.meta.set('hls_ram_mb', setting);
+        // Действует сразу: уже лежащее в памяти остаётся, новое — по новому лимиту
+        ctx.hlsStore.setLimit(ctx.hlsRamLimitMb() * 1048576);
+        console.log(`⚡ HLS: лимит кэша в памяти — ${Math.round(ctx.hlsStore.limitBytes / 1048576)} МБ (${setting})`);
+        return hlsCacheState();
     }));
 
     return router;

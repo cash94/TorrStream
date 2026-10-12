@@ -151,7 +151,45 @@ function createCatalogsService(ctx) {
      * Скачивает один каталог в воркере и сохраняет, если он изменился.
      * @returns {Promise<{changed: boolean}>}
      */
-    async function updateOne(name) {
+    // ---- Защита от лавины обновлений ----
+    //
+    // Обновление каталога запрашивает и само приложение: открыл категорию, а
+    // она старше 6 часов (catalog.js: checkAndUpdateCatalogIfNeeded). Сотня
+    // устройств, открывших устаревший каталог разом, — сотня загрузок с
+    // зеркала, а намеренно — способ положить сервер. Поэтому:
+    //  - один каталог качается в один момент только раз: остальные запросы
+    //    ждут ту же загрузку (updateOne);
+    //  - после попытки (удачной или нет) новая — не раньше UPDATE_COOLDOWN_MS,
+    //    а запросы в эту паузу сразу получают текущий каталог (requestUpdate).
+    //    Администратор может обновить без паузы (force).
+    const UPDATE_COOLDOWN_MS = 15 * 60 * 1000;
+    const updatingOne = new Map();     // имя → промис идущей загрузки
+    const lastAttempt = new Map();  // имя → время начала последней загрузки
+
+    function updateOne(name) {
+        const running = updatingOne.get(name);
+        if (running) return running;
+        lastAttempt.set(name, Date.now());
+        const task = fetchOne(name).finally(() => updatingOne.delete(name));
+        updatingOne.set(name, task);
+        return task;
+    }
+
+    /**
+     * Обновление по запросу клиента. { changed, skipped } — skipped: каталог
+     * проверяли меньше UPDATE_COOLDOWN_MS назад, загрузки не было.
+     */
+    function requestUpdate(name, { force = false } = {}) {
+        if (!force && !updatingOne.has(name)) {
+            const since = Date.now() - (lastAttempt.get(name) || 0);
+            if (since < UPDATE_COOLDOWN_MS) {
+                return Promise.resolve({ changed: false, skipped: true, retryInSec: Math.ceil((UPDATE_COOLDOWN_MS - since) / 1000) });
+            }
+        }
+        return updateOne(name);
+    }
+
+    async function fetchOne(name) {
         const url = CATALOG_SOURCES[name];
         if (!url) throw new Error(`Неизвестный каталог: ${name}`);
         console.log(`📥 Загрузка каталога: ${url}`);
@@ -293,6 +331,7 @@ function createCatalogsService(ctx) {
         getFromRAM,
         loadToRAM,
         updateOne,
+        requestUpdate,
         updateAll,
         initialize,
         downloadAndExtractGzip,

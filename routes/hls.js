@@ -1,5 +1,4 @@
 const { Router } = require('express');
-const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const { hlsStreamSchema, hlsSeekSchema, hlsCleanupSchema, streamPauseResumeSchema, validate } = require('../lib/validation');
@@ -16,6 +15,8 @@ function createHlsRoutes(ctx) {
     const clients = ctx.services.clients;
     const binaries = ctx.services.binaries;
     const { activeStreams } = ctx;
+    // Сегменты лежат в памяти или на диске — спрашиваем хранилище (lib/hls-store.js)
+    const store = ctx.hlsStore;
     const { isWindows } = ctx.config;
 
     // GET /hls/stream
@@ -118,11 +119,11 @@ function createHlsRoutes(ctx) {
         const clientId = req.clientId;
         const stream = activeStreams.get(req.params.streamId);
         if (!stream) return res.status(404).json({ error: 'Поток не найден' });
-        const exists = (p) => fs.promises.access(p).then(() => true, () => false);
+        const rel = (p) => store.relOf(p);
         const [files, initExists, playlistExists] = await Promise.all([
-            fs.promises.readdir(stream.outputDir).catch(() => []),
-            exists(stream.initPath),
-            exists(stream.playlistPath)
+            store.list(rel(stream.outputDir)),
+            store.exists(rel(stream.initPath)),
+            store.exists(rel(stream.playlistPath))
         ]);
         res.json({
             id: stream.id, url: stream.url, uptime: Date.now() - stream.startTime,
@@ -133,7 +134,8 @@ function createHlsRoutes(ctx) {
             initExists, playlistExists,
             ffmpegRunning: stream.process && !stream.process.killed,
             hasClient: stream.clients.has(clientId),
-            dv: stream.dv
+            dv: stream.dv,
+            inMemory: !!stream.inMemory
         });
     }));
 
@@ -161,11 +163,12 @@ function createHlsRoutes(ctx) {
         // Сегменты лежат в папке текущего поколения потока
         const stream = activeStreams.get(streamId);
         const streamDir = stream?.outputDir || path.join(ctx.HLS_DIR, streamId);
-        try { await fs.promises.access(streamDir); } catch (e) {
+        const dirRel = store.relOf(streamDir);
+        const files = dirRel ? await store.list(dirRel) : [];
+        if (!files.length) {
             return res.status(404).json({ error: 'Директория потока не найдена' });
         }
 
-        const files = await fs.promises.readdir(streamDir);
         const segments = files
             .filter(file => file.startsWith('segment') && file.endsWith('.mp4'))
             .map(file => {
@@ -176,10 +179,8 @@ function createHlsRoutes(ctx) {
 
         const currentCount = segments.length;
         const toDelete = segments.filter(s => s.number < keepFrom);
-        const deletePromises = toDelete.map(seg =>
-            fs.promises.unlink(path.join(streamDir, seg.file)).catch(() => null));
-        const deleteResults = await Promise.all(deletePromises);
-        const deletedCount = deleteResults.filter(r => r !== null).length;
+        const deleteResults = await Promise.all(toDelete.map(seg => store.unlink(`${dirRel}/${seg.file}`)));
+        const deletedCount = deleteResults.filter(Boolean).length;
         const remainingSegments = currentCount - deletedCount;
 
         if (stream) stream.segmentCount = remainingSegments;

@@ -155,6 +155,42 @@ class ModuleLoader {
         } catch (e) { return {}; }
     }
 
+    // ==================== ВКЛЮЧЕНИЕ И ВЫКЛЮЧЕНИЕ ====================
+    //
+    // Выключенный модуль остаётся установленным, но не загружается. Удалять
+    // нельзя: автоустановка из реестра (checkForUpdates) через полчаса вернула
+    // бы его обратно. Список — отдельным файлом, а не полем в registry.json:
+    // установка новой версии переписывает запись реестра целиком.
+
+    _disabledPath() {
+        return path.join(this.modulesDir, 'disabled.json');
+    }
+
+    _getDisabled() {
+        try {
+            const list = JSON.parse(fs.readFileSync(this._disabledPath(), 'utf8'));
+            return new Set(Array.isArray(list) ? list : []);
+        } catch (e) { return new Set(); }
+    }
+
+    isDisabled(name) {
+        return this._getDisabled().has(name);
+    }
+
+    /** Включить (enabled = true) или выключить модуль — сразу и после перезапуска */
+    setEnabled(name, enabled) {
+        if (!this._getRegistry()[name]) throw new Error(`Модуль не установлен: ${name}`);
+        const disabled = this._getDisabled();
+        if (enabled) disabled.delete(name); else disabled.add(name);
+        fs.writeFileSync(this._disabledPath(), JSON.stringify(Array.from(disabled), null, 2));
+        if (enabled) {
+            if (!this.loaded.has(name)) this.loadModule(name);
+        } else {
+            this.unloadModule(name);
+        }
+        console.log(`🧩 Модуль ${name} ${enabled ? 'включён' : 'выключен'}`);
+    }
+
     // ==================== ЗАГРУЗКА И ВЫПОЛНЕНИЕ ====================
 
     /**
@@ -429,7 +465,8 @@ class ModuleLoader {
                 console.log(`🔄 Обновление модуля: ${upd.name}`);
                 try {
                     await this.installModule(upd.name, upd.url, upd.sha256, upd.codeSha256);
-                    this.loadModule(upd.name);
+                    // Выключенный обновляем на диске, но не запускаем
+                    if (!this.isDisabled(upd.name)) this.loadModule(upd.name);
                 } catch (e) {
                     console.error(`   ❌ Ошибка обновления ${upd.name}:`, e.message);
                 }
@@ -443,7 +480,12 @@ class ModuleLoader {
 
     _loadInstalledModules() {
         const registry = this._getRegistry();
+        const disabled = this._getDisabled();
         for (const name of Object.keys(registry)) {
+            if (disabled.has(name)) {
+                console.log(`🧩 Модуль выключен в админке, не загружаем: ${name}`);
+                continue;
+            }
             try {
                 this.loadModule(name);
             } catch (e) {
@@ -460,18 +502,43 @@ class ModuleLoader {
         // это запуск чужого кода; без проверки маршруты закрыты совсем
         const adminAuth = this.requireAdmin || ((req, res) => res.status(403).json({ error: 'Доступ запрещён' }));
 
-        // Список установленных модулей
+        // Список установленных модулей — все, и включённые, и выключенные
+        // (раньше только загруженные: выключенный пропал бы из списка)
         this.app.get('/api/modules', adminAuth, (req, res) => {
-            const list = [];
-            for (const [name, entry] of this.loaded) {
-                list.push({
+            const registry = this._getRegistry();
+            const disabled = this._getDisabled();
+            const list = Object.keys(registry).map((name) => {
+                const meta = registry[name] || {};
+                const entry = this.loaded.get(name);
+                return {
                     name,
-                    version: entry.meta.version,
-                    loadedAt: entry.loadedAt,
-                    sourceUrl: entry.meta.sourceUrl,
-                });
-            }
+                    version: (entry && entry.meta.version) || meta.version || '0.0.0',
+                    enabled: !disabled.has(name),
+                    loaded: !!entry,
+                    loadedAt: entry ? entry.loadedAt : null,
+                    installedAt: meta.installedAt || null,
+                    sourceUrl: meta.sourceUrl || null,
+                };
+            });
             res.json({ success: true, modules: list });
+        });
+
+        // Включить / выключить модуль (админка → «Модули»)
+        this.app.post('/api/modules/:name/enable', adminAuth, (req, res) => {
+            try {
+                this.setEnabled(req.params.name, true);
+                res.json({ success: true });
+            } catch (e) {
+                res.status(400).json({ error: e.message });
+            }
+        });
+        this.app.post('/api/modules/:name/disable', adminAuth, (req, res) => {
+            try {
+                this.setEnabled(req.params.name, false);
+                res.json({ success: true });
+            } catch (e) {
+                res.status(400).json({ error: e.message });
+            }
         });
 
         // Доступные модули (с GitHub)
@@ -500,6 +567,8 @@ class ModuleLoader {
         // Перезагрузить модуль
         this.app.post('/api/modules/:name/reload', adminAuth, (req, res) => {
             try {
+                if (!this._getRegistry()[req.params.name]) throw new Error('Модуль не установлен');
+                if (this.isDisabled(req.params.name)) throw new Error('Модуль выключен — сначала включите');
                 this.loadModule(req.params.name);
                 res.json({ success: true });
             } catch (e) {

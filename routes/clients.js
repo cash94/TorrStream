@@ -43,17 +43,35 @@ function createClientsRoutes(ctx) {
     });
 
     // GET /api/clients (admin)
+    //
+    // accounts — учётки с их устройствами (сессиями) для группировки в админке.
+    // Устройство после входа работает под общим clientId учётки (data_id), так
+    // что вся учётка — одна строка clients с userId, а сами устройства видны
+    // только в sessions. clients остаётся плоским списком, как раньше: админка
+    // с зеркала встречается и со старым сервером, и наоборот.
     router.get('/clients', requireAdmin, (req, res) => {
         const allClients = clients.getAllClients();
+        const users = ctx.repos.users.listWithData();
+        const userByDataId = new Map(users.map((u) => [u.dataId, u.userId]));
         const clientsList = Object.entries(allClients).map(([id, data]) => ({
             id,
             firstSeen: data.firstSeen,
             lastSeen: data.lastSeen,
             userAgent: data.userAgent?.substring(0, 50),
             ip: data.ip,
-            hasConfig: !!data.torrentServer
+            hasConfig: !!data.torrentServer,
+            userId: userByDataId.get(id) || null
         }));
-        res.json({ total: clientsList.length, clients: clientsList });
+        const sessions = ctx.repos.sessions.listAll();
+        const accounts = users.map((u) => ({
+            userId: u.userId,
+            login: u.login,
+            role: u.role,
+            lastLogin: u.lastLogin,
+            devices: sessions.filter((s) => s.userId === u.userId)
+                .map((s) => ({ userAgent: s.userAgent, createdAt: s.createdAt, lastSeen: s.lastSeen }))
+        }));
+        res.json({ total: clientsList.length, clients: clientsList, accounts });
     });
 
     return router;
