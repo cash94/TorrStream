@@ -164,6 +164,35 @@ function createAdminRoutes(ctx) {
         return hlsCacheState();
     }));
 
+    // ---- Обновление сервера (services/updater.js) ----
+    // GET — состояние; POST check — проверить сейчас; install — скачать,
+    // заменить и перезапуститься; rollback — вернуть прежнюю версию;
+    // settings { auto } — ставить обновления самому ночью
+    const updater = ctx.services.updater;
+    // Ещё не проверяли (сервер только что запущен) — проверяем сразу, чтобы
+    // отметка о новой версии не ждала первой плановой проверки
+    router.get('/admin/update', requireAdmin, handle(async () => {
+        if (!updater.state().checkedAt) await updater.check();
+        return updater.state();
+    }));
+    router.post('/admin/update/check', requireAdmin, handle(() => updater.check()));
+    router.post('/admin/update/install', requireAdmin, handle(async () => {
+        try { return await updater.install(); } catch (e) { throw new AccountError('update_failed', e.message, 400); }
+    }));
+    router.post('/admin/update/rollback', requireAdmin, handle(async () => {
+        try { return await updater.rollback(); } catch (e) { throw new AccountError('rollback_failed', e.message, 400); }
+    }));
+    router.post('/admin/update/settings', requireAdmin, handle((req) => updater.setAuto(!!(req.body || {}).auto)));
+
+    // GET /api/server/streams — сколько сейчас смотрят. Только с самого
+    // устройства: по нему приложение TorrStream Server на Android выбирает
+    // момент для автоустановки обновления
+    router.get('/server/streams', (req, res) => {
+        const ip = String(req.socket.remoteAddress || '').replace(/^::ffff:/, '');
+        if (ip !== '127.0.0.1' && ip !== '::1') return res.status(403).json({ error: 'Только локально' });
+        res.json({ active: ctx.activeStreams.size });
+    });
+
     return router;
 }
 

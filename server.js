@@ -1,4 +1,6 @@
-const version = 'TorrStream.1.0.51';
+const version = 'TorrStream.1.0.52';
+// `TorrStream --version` — проверка новой сборки перед заменой (services/updater.js)
+if (process.argv.includes('--version')) { console.log(version); process.exit(0); }
 const express = require('express');
 const cors = require('cors');
 const { spawn } = require('child_process');
@@ -70,6 +72,7 @@ const { createProxyRoutes } = require('./routes/proxy.js');
 const { resolvePublicDir } = require('./lib/public-dir.js');
 const { createMsxRoutes } = require('./routes/msx.js');
 const { createHlsService } = require('./services/hls.js');
+const { createUpdaterService } = require('./services/updater.js');
 const { createHlsRoutes } = require('./routes/hls.js');
 
 
@@ -209,6 +212,8 @@ ctx.services.binaries = createBinariesService(ctx);
 ctx.services.status = createStatusService(ctx);
 ctx.services.fileInfo = createFileInfoService(ctx);
 ctx.services.hls = createHlsService(ctx);
+// Обновление сервера из админки (вкладка «Система»)
+ctx.services.updater = createUpdaterService(ctx);
 
 
 
@@ -335,6 +340,7 @@ function shutdown() {
   ctx.services.status.stop();
   ctx.services.catalogs.stop();
   ctx.services.clients.stop();
+  ctx.services.updater.stop();
   // Останавливает таймеры очистки и убивает активные ffmpeg: иначе они
   // переживали сервер и продолжали писать сегменты
   ctx.services.hls.stop();
@@ -434,7 +440,19 @@ async function startServer() {
     }
   }).catch(e => console.error('❌ Инициализация каталогов:', e.message));
 
-  app.listen(PORT, () => {
+  let listenTries = 0;
+  const listen = () => app.listen(PORT, onListening).on('error', (e) => {
+    if (e.code === 'EADDRINUSE' && ++listenTries <= 20) {
+      if (listenTries === 1) console.log(`⏳ Порт ${PORT} занят — жду, пока освободится...`);
+      setTimeout(listen, 1000);
+      return;
+    }
+    console.error(`❌ Не удалось занять порт ${PORT}: ${e.message}`);
+    process.exit(1);
+  });
+  listen();
+
+  function onListening() {
 
     // Получаем реальный IP адрес
     const localIp = ctx.services.status.getLocalIpAddress()
@@ -455,7 +473,7 @@ async function startServer() {
     });
     startTorrServerIfExists();
     console.log(`version: ${version}`);
-  });
+  }
 }
 
 startServer();
