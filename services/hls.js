@@ -404,6 +404,140 @@ function createHlsService(ctx) {
         return lines.join('\n') + '\n';
     }
 
+    // ============ ДОРОЖКИ В ПОТОКЕ ============
+    //
+    // Режим для нового плеера (запрос с tracks=1): в потоке сразу несколько
+    // аудиодорожек (отдельные плейлисты audio0…audioN, hls.js переключает их без
+    // перезапуска ffmpeg) и текстовые субтитры (subs/sN.vtt — плеер показывает их
+    // сам). Сколько — две настройки админки («Настройки»): hls_max_audio и
+    // hls_max_subs, от 1 до 8, по умолчанию по одной. Берётся окно вокруг
+    // выбранной дорожки (windowTracks), чтобы соседние переключались сразу.
+    // Старый плеер (без tracks=1) получает прежний поток stream_main.
+
+    const MAX_TRACKS_LIMIT = 8;
+    // Сколько просмотренного держим позади (перемотка назад без перезапуска);
+    // объём ограничивается ещё и в байтах — в маршруте очистки
+    const BACK_WINDOW_SEC = Math.max(10, Number(process.env.HLS_BACK_WINDOW_SEC) || 150);
+    const TEXT_SUBS = ['subrip', 'srt', 'ass', 'ssa', 'mov_text', 'webvtt', 'text'];
+    // Что mp4 (fMP4) умеет положить как есть; остальное (pcm, vorbis, wma…) — в AAC
+    const COPY_AUDIO = ['aac', 'ac3', 'eac3', 'mp3', 'opus', 'flac', 'dts', 'truehd', 'alac'];
+    const STRICT_AUDIO = ['opus', 'flac', 'dts', 'truehd', 'alac'];
+
+    const DEFAULT_MAX_TRACKS = 1;
+
+    /** Лимиты одновременных дорожек в потоке: { audio, subs } (админка → «Настройки») */
+    function trackLimits() {
+        const read = (key) => {
+            const n = parseInt(ctx.repos.meta.get(key), 10);
+            return n >= 1 && n <= MAX_TRACKS_LIMIT ? n : DEFAULT_MAX_TRACKS;
+        };
+        return { audio: read('hls_max_audio'), subs: read('hls_max_subs') };
+    }
+
+    function setTrackLimits({ audio, subs }) {
+        const ok = (n) => Number.isInteger(n) && n >= 1 && n <= MAX_TRACKS_LIMIT;
+        if (audio !== undefined) { if (!ok(audio)) throw new Error('bad audio'); ctx.repos.meta.set('hls_max_audio', String(audio)); }
+        if (subs !== undefined) { if (!ok(subs)) throw new Error('bad subs'); ctx.repos.meta.set('hls_max_subs', String(subs)); }
+        return trackLimits();
+    }
+
+    /**
+     * Окно из max дорожек вокруг выбранной: одна перед ней, остальные после
+     * (max 4 из 8, выбрана 5-я → 4, 5, 6, 7; выбрана 3-я → 2, 3, 4, 5). У краёв
+     * окно сдвигается внутрь. Соседние дорожки так переключаются без перезапуска.
+     */
+    function windowTracks(all, selected, max) {
+        if (all.length <= max) return all.slice();
+        const pos = Math.max(0, all.indexOf(selected));
+        let start = pos - Math.floor((max - 1) / 2);
+        start = Math.max(0, Math.min(start, all.length - max));
+        return all.slice(start, start + max);
+    }
+
+    /** Дорожка с пометкой default, иначе первая из списка */
+    function defaultOf(all, streams) {
+        const d = all.find((i) => streams[i] && streams[i].disposition && streams[i].disposition.default === 1);
+        return d !== undefined ? d : all[0];
+    }
+
+    /**
+     * Какие дорожки кладём в поток. multiChannel (переключатель в плеере) —
+     * аудио как есть (телевизор играет все кодеки), иначе всё в AAC стерео.
+     */
+    function tracksPlan(probe, audioTrack, subTrack, multiChannel, limits) {
+        const streams = (probe && probe.streams) || [];
+        const audioAll = streams.filter((x) => x.codec_type === 'audio');
+        const subsAll = streams.filter((x) => x.codec_type === 'subtitle');
+        const audioIdx = audioAll.map((_, i) => i);
+        // Плеер не выбирал — дорожка с пометкой default, иначе первая
+        const selectedAudio = audioTrack != null && audioTrack >= 0 && audioTrack < audioAll.length ? audioTrack : (audioAll.length ? defaultOf(audioIdx, audioAll) : 0);
+        const audio = audioAll.length ? windowTracks(audioIdx, selectedAudio, limits.audio) : [];
+        const textSubs = subsAll.map((x, i) => (TEXT_SUBS.includes((x.codec_name || '').toLowerCase()) ? i : -1)).filter((i) => i >= 0);
+        // Субтитры выключены — в поток всё равно кладём default (иначе первые),
+        // чтобы включались сразу
+        const subCenter = subTrack != null && textSubs.includes(subTrack) ? subTrack : (textSubs.length ? defaultOf(textSubs, subsAll) : null);
+        const subs = textSubs.length ? windowTracks(textSubs, subCenter, limits.subs) : [];
+        const audioCodecs = audio.map((i) => {
+            const codec = (audioAll[i].codec_name || '').toLowerCase();
+            return multiChannel && COPY_AUDIO.includes(codec) ? codec : 'aac';
+        });
+        return { audio, subs, selectedAudio, audioCodecs, audioAll, subsAll, multiChannel };
+    }
+
+    /** Аргументы ffmpeg после входа: hls с видео и аудиогруппой + субтитры отдельными выходами */
+    function tracksArgs(plan, dvPlan, outBase, ingest) {
+        const args = ['-map', '0:v:0'];
+        plan.audio.forEach((i) => args.push('-map', `0:a:${i}`));
+        args.push('-map_metadata', '-1', '-map_chapters', '-1', '-threads', '0', '-codec:v:0', 'copy', ...dvPlan.args);
+        plan.audioCodecs.forEach((codec, k) => {
+            if (codec === 'aac') args.push(`-c:a:${k}`, 'aac', `-ac:a:${k}`, '2', `-b:a:${k}`, '256000');
+            else args.push(`-c:a:${k}`, 'copy');
+        });
+        if (plan.audioCodecs.some((c) => STRICT_AUDIO.includes(c))) args.push('-strict', '-2');
+        args.push('-max_muxing_queue_size', '1024', '-max_delay', '0',
+            '-f', 'hls', '-hls_segment_type', 'fmp4',
+            '-hls_fmp4_init_filename', 'init.mp4', '-start_number', '0',
+            '-hls_segment_filename', `${outBase}/%v/seg%d.mp4`, '-hls_playlist_type', 'event',
+            '-hls_list_size', '0', '-hls_flags', 'discont_start+append_list+omit_endlist',
+            '-hls_segment_options', 'movflags=+empty_moov+default_base_moof+skip_trailer+omit_tfhd_offset+frag_discont');
+        if (ingest) args.push('-method', 'PUT', '-http_persistent', '1', '-ignore_io_errors', '1');
+        const vsm = plan.audio.length
+            ? ['v:0,agroup:aud,name:video', ...plan.audio.map((_, k) => `a:${k},agroup:aud,name:audio${k}`)].join(' ')
+            : 'v:0,name:video';
+        args.push('-var_stream_map', vsm, `${outBase}/%v/index.m3u8`);
+        // Субтитры: каждая дорожка — растущий WebVTT. flush_packets — реплика
+        // уходит сразу, а не когда наберётся буфер
+        plan.subs.forEach((i) => {
+            args.push('-map', `0:s:${i}`, '-c:s', 'webvtt', '-flush_packets', '1', '-f', 'webvtt');
+            if (ingest) args.push('-method', 'PUT');
+            args.push(`${outBase}/subs/s${i}.vtt`);
+        });
+        return args;
+    }
+
+    /** master.m3u8: видео + EXT-X-MEDIA на каждую аудиодорожку */
+    function buildTracksMaster(probe, plan, label, dvPlan) {
+        const sel = plan.audioAll[plan.selectedAudio];
+        const base = buildMasterPlaylist(probe, 'video/index.m3u8', 'aac', label, false, dvPlan).trim().split('\n');
+        const at = base.findIndex((l) => l.startsWith('#EXT-X-STREAM-INF'));
+        if (at < 0 || !plan.audio.length) return base.join('\n') + '\n';
+        const selCodec = plan.audioCodecs[plan.audio.indexOf(plan.selectedAudio)] || 'aac';
+        const audioCodec = selCodec === 'aac' ? 'mp4a.40.2' : audioCodecRFC6381(sel.codec_name, sel.profile);
+        let inf = base[at].replace(/CODECS="([^",]*)[^"]*"/, (m, v) => `CODECS="${[v, audioCodec].filter(Boolean).join(',')}"`);
+        inf = inf.replace('#EXT-X-STREAM-INF:', '#EXT-X-STREAM-INF:AUDIO="aud",');
+        const q = (v) => String(v).replace(/"/g, "'");
+        const media = plan.audio.map((i, k) => {
+            const a = plan.audioAll[i];
+            const lang = (a.tags && a.tags.language) || 'und';
+            const title = (a.tags && a.tags.title) || '';
+            const ch = plan.audioCodecs[k] === 'aac' ? 2 : (a.channels || 2);
+            return `#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="${q(`${i + 1}. ${title || lang}`)}",LANGUAGE="${q(lang)}",` +
+                `DEFAULT=${i === plan.selectedAudio ? 'YES' : 'NO'},AUTOSELECT=YES,CHANNELS="${ch}",URI="audio${k}/index.m3u8"`;
+        });
+        base.splice(at, 1, ...media, inf);
+        return base.join('\n') + '\n';
+    }
+
     // ============ PROCESS / CLEANUP / QUEUE ============
     /** Удалить папку потока (абсолютный путь внутри HLS_DIR) — в памяти и на диске */
     function cleanupStreamDir(streamId, outputDir) {
@@ -485,7 +619,8 @@ function createHlsService(ctx) {
     }
 
     // ============ CREATE HLS STREAM ============
-    async function createHLSStream(inputUrl, streamId, startTime = null, torrServerUrl = null, audioTrack = null, isSeek = false, multiChannel = false, duration = null, clientId, subTrack = null, masterMeta = null, dv = false, generation = 0) {
+    async function createHLSStream(inputUrl, streamId, startTime = null, torrServerUrl = null, audioTrack = null, isSeek = false, multiChannel = false, duration = null, clientId, subTrack = null, masterMeta = null, dv = false, generation = 0, opts = {}) {
+        const tracksMode = !!opts.tracks;
         newStream.set(streamId, true);
 
         if (!isAllowedInputUrl(inputUrl)) {
@@ -500,9 +635,11 @@ function createHlsService(ctx) {
         const outputDir = path.join(rootDir, `g${generation}`);
         const outRel = `${streamId}/g${generation}`;
         const urlPrefix = `/hls/${outRel}`;
-        const playlistPath = path.join(outputDir, 'stream_main.m3u8');
-        const playlistRel = `${outRel}/stream_main.m3u8`;
-        const initPath = path.join(outputDir, 'init.mp4');
+        // Новый режим — по папкам: video/, audio0…/, subs/
+        const videoRel = tracksMode ? `${outRel}/video` : outRel;
+        const playlistPath = tracksMode ? path.join(outputDir, 'video', 'index.m3u8') : path.join(outputDir, 'stream_main.m3u8');
+        const playlistRel = tracksMode ? `${videoRel}/index.m3u8` : `${outRel}/stream_main.m3u8`;
+        let initPath = path.join(outputDir, 'init.mp4');
         // Есть приёмник — ffmpeg шлёт файлы ему (PUT), сервер держит их в
         // памяти; нет — пишет в папку, как раньше
         const ingestBase = store.ingestBase;
@@ -518,7 +655,11 @@ function createHlsService(ctx) {
             // Новый поток (не перемотка) начинает с чистой папки потока
             if (!isSeek) await cleanupStreamDir(streamId, rootDir).catch(() => { });
             store.openDir(outRel);
-            if (!ingestBase) await fs.promises.mkdir(outputDir, { recursive: true });
+            if (!ingestBase) {
+                await fs.promises.mkdir(outputDir, { recursive: true });
+                // Папки вариантов ffmpeg создаёт сам, а для субтитров — отдельные выходы
+                if (tracksMode) await fs.promises.mkdir(path.join(outputDir, 'subs'), { recursive: true });
+            }
         })();
 
         const [_, audioMapping, probe, canStripDovi] = await Promise.all([
@@ -528,10 +669,23 @@ function createHlsService(ctx) {
         if (dvPlan.kind !== 'none') {
             console.log(`🎬 [${streamId}] Dolby Vision P${dvPlan.dovi.profile}.${dvPlan.dovi.compat} → ${dvPlan.kind}`);
         }
+        const plan = tracksMode ? tracksPlan(probe, audioTrack, subTrack, multiChannel, opts.limits || trackLimits()) : null;
+        if (plan) {
+            // Вариантов больше одного — init с номером варианта
+            initPath = path.join(outputDir, 'video', plan.audio.length ? 'init_0.mp4' : 'init.mp4');
+            masterContent = null;   // зависит от выбранной дорожки — собираем заново
+        }
 
         const adjustedDuration = (duration && startTime) ? Math.max(0, duration - startTime) : duration;
 
         const ffmpegArgs = [];
+        // Дорожки в потоке: видео, каждое аудио и субтитры — отдельные выходы, и
+        // без -copyts каждый ffmpeg сдвигал к нулю по-своему: видео начинается с
+        // ключевого кадра ДО точки перемотки, а субтитры — от неё (реплики
+        // спешили на расстояние до ключевого кадра, до нескольких секунд), а
+        // B-кадры сдвигали видео относительно звука. С исходными метками у всех
+        // одна шкала; плеер берёт её начало у hls.js (INIT_PTS_FOUND)
+        if (plan) ffmpegArgs.push('-copyts');
         if (startTime && startTime > 0) {
             ffmpegArgs.push('-ss', startTime.toFixed(3), '-noaccurate_seek');
         } else {
@@ -546,6 +700,9 @@ function createHlsService(ctx) {
             '-protocol_whitelist', INPUT_PROTOCOLS,
             '-i', inputUrl
         );
+        if (plan) {
+            ffmpegArgs.push(...tracksArgs(plan, dvPlan, outBase, !!ingestBase));
+        } else {
         ffmpegArgs.push('-map', '0:v:0', '-map', audioMapping.mapArg);
         if (subTrack !== null) ffmpegArgs.push('-map', `0:s:${subTrack}`);
         ffmpegArgs.push(
@@ -575,6 +732,7 @@ function createHlsService(ctx) {
             ffmpegArgs.push('-var_stream_map', 'v:0,a:0,name:main');
         }
         ffmpegArgs.push(ingestBase ? `${outBase}/stream_%v.m3u8` : path.join(outputDir, 'stream_%v.m3u8'));
+        }
 
         return new Promise((resolve, reject) => {
             const bin = fs.existsSync(FFMPEG_PATH) ? FFMPEG_PATH : 'ffmpeg';
@@ -600,7 +758,8 @@ function createHlsService(ctx) {
                 }
             }, 30000);
 
-            const SEGMENT_OPEN_RE = /Opening '[^']*segment\d+\.mp4' for writing/g;
+            // Буфер считается по сегментам видео: аудио и субтитры режутся иначе
+            const SEGMENT_OPEN_RE = plan ? /Opening '[^']*\/video\/seg\d+\.mp4' for writing/g : /Opening '[^']*segment\d+\.mp4' for writing/g;
 
             ffmpeg.stderr.on('data', async (data) => {
                 const output = data.toString();
@@ -648,7 +807,9 @@ function createHlsService(ctx) {
                         const audioMode = isAudioCopy ? 'copy' : 'aac';
                         const h = probe?.streams?.find(s => s.codec_type === 'video')?.height || 0;
                         const label = h >= 2160 ? '4K UHD' : h >= 1080 ? 'Full HD' : h >= 720 ? 'HD' : h >= 480 ? 'SD' : 'Default';
-                        if (!masterContent) {
+                        if (plan) {
+                            masterContent = buildTracksMaster(probe, plan, label, dvPlan);
+                        } else if (!masterContent) {
                             masterContent = buildMasterPlaylist(probe, 'stream_main.m3u8', audioMode, label, subTrack !== null, dvPlan);
                         }
                         await store.write(masterRel, masterContent);
@@ -661,10 +822,12 @@ function createHlsService(ctx) {
 
                     const streamInfo = {
                         id: streamId, process: ffmpeg, url: inputUrl, outputDir, rootDir,
-                        generation, urlPrefix, playlistPath, outRel, inMemory: !!ingestBase,
+                        generation, urlPrefix, playlistPath, outRel, videoRel, inMemory: !!ingestBase,
+                        opts: tracksMode ? { tracks: true } : {},
+                        tracks: plan ? { audio: plan.audio, subs: plan.subs, selectedAudio: plan.selectedAudio } : null,
                         masterPlaylistPath, initPath, startTime: Date.now(), lastActivity: Date.now(),
                         clients: new Set(), clientId, duration: adjustedDuration, originalDuration: duration,
-                        seekOffset: startTime || 0, audioTrack: audioMapping.selectedTrack,
+                        seekOffset: startTime || 0, audioTrack: plan ? plan.selectedAudio : audioMapping.selectedTrack,
                         multiChannel, isPaused: false, clearPaused: false, timeout: null,
                         segmentCount: 0, targetDuration, maxSegments, minSegments,
                         isBufferFull: false, masterMeta: masterContent, dv: !!dv,
@@ -679,9 +842,15 @@ function createHlsService(ctx) {
                     resolve({
                         success: true, streamId, generation,
                         playlistUrl: `${urlPrefix}/master.m3u8`,
-                        mediaPlaylistUrl: `${urlPrefix}/stream_main.m3u8`,
+                        mediaPlaylistUrl: plan ? `${urlPrefix}/video/index.m3u8` : `${urlPrefix}/stream_main.m3u8`,
                         type: 'hls', duration: adjustedDuration, originalDuration: duration,
-                        seekOffset: startTime || 0, audioTrack: audioMapping.selectedTrack, multiChannel
+                        seekOffset: startTime || 0, audioTrack: plan ? plan.selectedAudio : audioMapping.selectedTrack, multiChannel,
+                        // Новый плеер: какие дорожки в потоке (порядок = порядок в master)
+                        tracks: plan ? {
+                            audio: plan.audio, selectedAudio: plan.selectedAudio, limits: opts.limits || trackLimits(),
+                            subs: plan.subs.map((i) => ({ index: i, url: `${urlPrefix}/subs/s${i}.vtt` })),
+                            backWindowSec: BACK_WINDOW_SEC
+                        } : undefined
                     });
                 }
             });
@@ -741,6 +910,11 @@ function createHlsService(ctx) {
 
     return {
         createHLSStream,
+        trackLimits,
+        setTrackLimits,
+        windowTracks,
+        MAX_TRACKS_LIMIT,
+        BACK_WINDOW_SEC,
         queueOperation,
         killFfmpegProcess,
         cleanupStreamDir,

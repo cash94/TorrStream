@@ -146,6 +146,24 @@ function createAdminRoutes(ctx) {
         };
     };
     router.get('/admin/hls-cache', requireAdmin, handle(() => hlsCacheState()));
+    // GET/POST /api/admin/hls-tracks { audio: 1…8, subs: 1…8 } — сколько
+    // аудиодорожек и субтитров сервер сразу кладёт в поток (окно вокруг
+    // выбранной); по умолчанию по одной — как раньше
+    const tracksState = () => Object.assign({ limit: ctx.services.hls.MAX_TRACKS_LIMIT }, ctx.services.hls.trackLimits());
+    router.get('/admin/hls-tracks', requireAdmin, handle(() => tracksState()));
+    router.post('/admin/hls-tracks', requireAdmin, handle((req) => {
+        const b = req.body || {};
+        const num = (v) => (v === undefined ? undefined : Math.floor(Number(v)));
+        try {
+            ctx.services.hls.setTrackLimits({ audio: num(b.audio), subs: num(b.subs) });
+        } catch (e) {
+            throw new AccountError('bad_value', `Число дорожек — от 1 до ${ctx.services.hls.MAX_TRACKS_LIMIT}`, 400);
+        }
+        const st = tracksState();
+        console.log(`🎧 HLS: в потоке до ${st.audio} аудиодорожек и ${st.subs} субтитров (новые запуски и перемотка)`);
+        return st;
+    }));
+
     router.post('/admin/hls-cache', requireAdmin, handle((req) => {
         const v = (req.body || {}).mb;
         let setting;
