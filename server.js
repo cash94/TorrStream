@@ -1,4 +1,4 @@
-const version = 'TorrStream.1.0.53';
+const version = 'TorrStream.1.0.54';
 // `TorrStream --version` — проверка новой сборки перед заменой (services/updater.js)
 if (process.argv.includes('--version')) { console.log(version); process.exit(0); }
 const express = require('express');
@@ -60,6 +60,7 @@ const { createCatalogsService } = require('./services/catalogs.js');
 const { createCatalogsRoutes } = require('./routes/catalogs.js');
 const { createTmdbRoutes } = require('./routes/tmdb.js');
 const { createTrailerRoutes } = require('./routes/trailers.js');
+const { createSearchSignRoutes } = require('./routes/search-sign.js');
 const { createBinariesService } = require('./services/binaries.js');
 const { createHlsStore, resolveLimitMb } = require('./lib/hls-store.js');
 const { createStatusService } = require('./services/status.js');
@@ -264,6 +265,7 @@ app.use('/api', createTrafficRoutes(ctx));
 app.use('/api', createCatalogsRoutes(ctx));
 app.use('/api', createTmdbRoutes(ctx));
 app.use('/api', createTrailerRoutes(ctx));
+app.use('/api', createSearchSignRoutes(ctx));
 app.use(createStatusRoutes(ctx));
 app.use('/api', createFileInfoRoutes(ctx));
 app.use('/api', createApiProxyRoutes(ctx));
