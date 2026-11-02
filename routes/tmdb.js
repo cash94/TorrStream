@@ -2,7 +2,7 @@ const { Router } = require('express');
 const fs = require('fs');
 const path = require('path');
 const { pipeline } = require('stream/promises');
-const { tmdbSearchSchema, tmdbIdSchema, tmdbSeasonSchema, tmdbPersonSchema, tmdbCollectionSchema, validate } = require('../lib/validation');
+const { tmdbSearchSchema, tmdbIdSchema, tmdbSeasonSchema, tmdbPersonSchema, tmdbCollectionPartsSchema, tmdbCollectionSchema, validate } = require('../lib/validation');
 const asyncHandler = require('../lib/async-handler.js');
 const { LRUCache } = require('../lib/lru-cache.js');
 const { pickLogo } = require('../services/tmdb.js');
@@ -67,6 +67,14 @@ const PERSON_CREDITS_LIMIT = 100;
 // Ограничен по размеру: id актёра приходит от клиента, и обычная Map росла бы
 // без предела
 const personCreditsCache = new LRUCache(500);
+
+// Режиссёрская фильмография (role=crew): из crew берём только эти работы.
+// Creator — создатель сериала: в карточке сериала плитка «Создатель» ведёт сюда же
+const PERSON_CREW_JOBS = ['Director', 'Creator'];
+
+// Состав коллекции («28 дней» → «28 дней спустя», «28 недель спустя»…) —
+// ряд «Коллекция» в карточке фильма. Меняется редко, держим как подборки
+const collectionPartsCache = new LRUCache(500);
 
 // Жанры TMDB, которые в фильмографию не входят: ток-шоу, новости, реалити.
 // Актёр там присутствует как гость, а не как роль.
@@ -465,10 +473,14 @@ function createTmdbRoutes(ctx) {
     // каталога есть подпись, и роль в ней уместнее года.
     router.get('/tmdb/person/credits', validate(tmdbPersonSchema, 'query'), asyncHandler(async (req, res) => {
         const { id } = req.validated;
+        const role = req.validated.role === 'crew' ? 'crew' : 'cast';
+        const cacheKey = `${id}:${role}`;
 
-        const cached = personCreditsCache.get(id);
+        // role в ответе — признак для клиента, что сервер его понял: старый
+        // сервер молча отдал бы актёрские роли вместо режиссёрских
+        const cached = personCreditsCache.get(cacheKey);
         if (cached && Date.now() - cached.ts < COLLECTION_CACHE_TTL_MS) {
-            return res.json({ success: true, personId: id, cached: true, items: cached.items });
+            return res.json({ success: true, personId: id, role, cached: true, items: cached.items });
         }
 
         const url = `person/${id}/combined_credits` +
@@ -479,7 +491,10 @@ function createTmdbRoutes(ctx) {
             const response = await apiProxy.tmdbGet(url);
             if (!response.ok) throw new Error(`HTTP ${response.status}`);
             const data = await response.json();
-            const cast = Array.isArray(data && data.cast) ? data.cast : [];
+            const list = Array.isArray(data && data[role]) ? data[role] : [];
+            const cast = role === 'crew'
+                ? list.filter((raw) => raw && PERSON_CREW_JOBS.includes(raw.job))
+                : list;
 
             // Один и тот же фильм приходит дважды, когда у актёра в нём две роли
             // (или роль и камео). В сетке это две одинаковые карточки, а ещё
@@ -520,13 +535,53 @@ function createTmdbRoutes(ctx) {
             const top = items.slice(0, PERSON_CREDITS_LIMIT);
             for (const it of top) delete it.rank;   // клиенту оно не нужно
 
-            personCreditsCache.set(id, { ts: Date.now(), items: top });
-            res.json({ success: true, personId: id, cached: false, items: top });
+            personCreditsCache.set(cacheKey, { ts: Date.now(), items: top });
+            res.json({ success: true, personId: id, role, cached: false, items: top });
         } catch (error) {
             console.error(`❌ Ошибка TMDB прокси (фильмография ${id}):`, error.message);
             // Просроченный кэш лучше пустой сетки
             if (cached) {
-                return res.json({ success: true, personId: id, cached: true, stale: true, items: cached.items });
+                return res.json({ success: true, personId: id, role, cached: true, stale: true, items: cached.items });
+            }
+            res.status(502).json({ success: false, error: 'Ошибка при запросе к TMDB', details: error.message });
+        }
+    }));
+
+    // GET /api/tmdb/collection/parts?id=1565
+    // Фильмы коллекции по порядку выхода — ряд «Коллекция» в карточке фильма.
+    // Проекция та же, что у фильмографии: телевизору нужна только карточка.
+    router.get('/tmdb/collection/parts', validate(tmdbCollectionPartsSchema, 'query'), asyncHandler(async (req, res) => {
+        const { id } = req.validated;
+        const cached = collectionPartsCache.get(id);
+        if (cached && Date.now() - cached.ts < COLLECTION_CACHE_TTL_MS) {
+            return res.json({ success: true, id, name: cached.name, cached: true, items: cached.items });
+        }
+        try {
+            const response = await apiProxy.tmdbGet(`collection/${id}?language=ru-RU`);
+            if (!response.ok) throw new Error(`HTTP ${response.status}`);
+            const data = await response.json();
+            const parts = Array.isArray(data && data.parts) ? data.parts : [];
+            const items = parts
+                .filter((raw) => raw && raw.id && raw.poster_path)
+                .map((raw) => ({
+                    id: raw.id,
+                    media_type: raw.media_type === 'tv' ? 'tv' : 'movie',
+                    title: raw.title || raw.name || '',
+                    poster_path: raw.poster_path,
+                    vote_average: typeof raw.vote_average === 'number' ? raw.vote_average : null,
+                    release_date: raw.release_date || raw.first_air_date || null,
+                    backdrop_path: raw.backdrop_path || null,
+                    overview: raw.overview || ''
+                }))
+                // Без даты — анонсы: в конец, остальные по порядку выхода
+                .sort((a, b) => (a.release_date || '9999').localeCompare(b.release_date || '9999'));
+            const name = (data && data.name) || '';
+            collectionPartsCache.set(id, { ts: Date.now(), name, items });
+            res.json({ success: true, id, name, cached: false, items });
+        } catch (error) {
+            console.error(`❌ Ошибка TMDB прокси (коллекция ${id}):`, error.message);
+            if (cached) {
+                return res.json({ success: true, id, name: cached.name, cached: true, stale: true, items: cached.items });
             }
             res.status(502).json({ success: false, error: 'Ошибка при запросе к TMDB', details: error.message });
         }
