@@ -5,7 +5,7 @@ const { pipeline } = require('stream/promises');
 const { tmdbSearchSchema, tmdbIdSchema, tmdbSeasonSchema, tmdbPersonSchema, tmdbCollectionPartsSchema, tmdbCollectionSchema, validate } = require('../lib/validation');
 const asyncHandler = require('../lib/async-handler.js');
 const { LRUCache } = require('../lib/lru-cache.js');
-const { pickLogo } = require('../services/tmdb.js');
+const { pickLogo, pickCertification } = require('../services/tmdb.js');
 
 // ==================== Подборки главной страницы ====================
 //
@@ -55,8 +55,9 @@ const LOGO_CONCURRENCY = 8;
 // (HOME.FETCH_TIMEOUT_MS). Не успевшие элементы уходят без поля logo, а
 // запросы доделываются в фоне — в кэш подборки и logoCache.
 const LOGO_ATTACH_BUDGET_MS = 4000;
-// Детали из кэша без логотипа: столько ждём его перед ответом (attachDetailLogo).
-// Не успел — карточка открывается с текстом, логотип догрузится в logoCache
+// Детали из кэша без логотипа или возрастного рейтинга: столько ждём их перед
+// ответом (attachDetailExtras). Не успел логотип — карточка открывается с
+// текстом, он догрузится в logoCache; рейтинг дотянет следующее открытие
 const DETAILS_LOGO_WAIT_MS = 1500;
 
 // ==================== Фильмография актёра ====================
@@ -131,19 +132,39 @@ function createTmdbRoutes(ctx) {
         return logo;
     }
 
+    /** Возрастной рейтинг (pickCertification) отдельным запросом — для старых записей кэша */
+    async function getCertification(type, id) {
+        const part = type === 'tv' ? 'content_ratings' : 'release_dates';
+        const response = await apiProxy.tmdbGet(`${type === 'tv' ? 'tv' : 'movie'}/${id}/${part}`);
+        if (response.status === 404) return null;
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        return pickCertification({ [part]: await response.json() }, type);
+    }
+
     /**
-     * Детали из кэша без поля logo → с логотипом (и в кэш). null — логотип не
-     * успел за DETAILS_LOGO_WAIT_MS или зеркало упало: отдать запись как есть.
+     * Детали из кэша, сохранённые до появления полей logo и certification, —
+     * дописать недостающие (и в кэш). Каждое ждём не дольше DETAILS_LOGO_WAIT_MS;
+     * не успело или зеркало упало — поле не пишем, спросим при следующем
+     * открытии. null — дописать нечего: отдать запись как есть.
      */
-    async function attachDetailLogo(type, id, payload) {
+    async function attachDetailExtras(type, id, payload) {
+        const jobs = [];
+        if (payload.indexOf('"logo":') === -1) jobs.push(['logo', getLogo]);
+        if (payload.indexOf('"certification":') === -1) jobs.push(['certification', getCertification]);
+        if (!jobs.length) return null;
         let timer;
+        const deadline = new Promise(resolve => { timer = setTimeout(resolve, DETAILS_LOGO_WAIT_MS); });
         try {
-            const logo = await Promise.race([
-                getLogo(type, id),
-                new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('timeout')), DETAILS_LOGO_WAIT_MS); })
-            ]);
+            const results = await Promise.all(jobs.map(([field, get]) => Promise.race([
+                get(type, id).then(value => ({ field, value }), () => null),
+                deadline.then(() => null)
+            ])));
             const data = JSON.parse(payload);
-            data.logo = logo;
+            let changed = false;
+            for (const r of results) {
+                if (r) { data[r.field] = r.value; changed = true; }
+            }
+            if (!changed) return null;
             tmdb.saveDetailToCache(type, id, data);
             return data;
         } catch (e) {
@@ -283,10 +304,9 @@ function createTmdbRoutes(ctx) {
             // его здесь (getLogo со своим кэшем) и сохраняем запись: телевизору
             // отдельного запроса за логотипом не нужно. Не успели за
             // DETAILS_LOGO_WAIT_MS — отдаём как есть, без задержки карточки
-            if (cached.payload.indexOf('"logo":') === -1) {
-                const withLogo = await attachDetailLogo(type, id, cached.payload);
-                if (withLogo) return res.json(withLogo);
-            }
+            // То же с возрастным рейтингом (certification) для плашки «16+»
+            const extended = await attachDetailExtras(type, id, cached.payload);
+            if (extended) return res.json(extended);
             return res.type('json').send(cached.payload);
         }
         try {

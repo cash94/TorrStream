@@ -277,6 +277,10 @@ function createTmdbService(ctx) {
             // у записей, сохранённых до появления поля, его нет вовсе — клиент
             // тогда спрашивает /api/tmdb/logo.
             logo: pickLogo(data.images?.logos),
+            // Возрастной рейтинг для карточки-«сцены»; сырые списки по странам не храним
+            certification: pickCertification(data, type),
+            release_dates: undefined,
+            content_ratings: undefined,
             title: type === 'tv' ? data.name : data.title,
             original_title: type === 'tv' ? data.original_name : data.original_title,
             release_date: type === 'tv' ? data.first_air_date : data.release_date,
@@ -337,7 +341,7 @@ function createTmdbService(ctx) {
         const run = (async () => {
             const endpoint = type === 'tv' ? 'tv' : 'movie';
             const response = await apiProxy.tmdbGet(
-                `${endpoint}/${id}?language=ru-RU&append_to_response=credits,videos,images,similar,recommendations&include_image_language=ru,en,null`);
+                `${endpoint}/${id}?language=ru-RU&append_to_response=credits,videos,images,similar,recommendations,${endpoint === 'tv' ? 'content_ratings' : 'release_dates'}&include_image_language=ru,en,null`);
             if (response.status === 404) return null;
             if (!response.ok) throw new Error(`HTTP ${response.status}`);
             const enriched = enrichDetails(await response.json(), type);
@@ -580,4 +584,34 @@ function pickLogo(logos) {
     return null;
 }
 
-module.exports = { createTmdbService, pickLogo };
+// ==================== Возрастной рейтинг ====================
+//
+// Плашка «16+» в карточке-«сцене». Российский рейтинг, если TMDB его знает,
+// иначе американский («R», «TV-MA») — как есть, без пересчёта в возраст.
+const CERT_COUNTRIES = ['RU', 'US'];
+
+/**
+ * Рейтинг из ответа TMDB с release_dates (фильм) или content_ratings (сериал).
+ * @returns {{country: string, value: string}|null} null — ни для одной страны нет
+ */
+function pickCertification(data, type) {
+    const list = type === 'tv' ? data?.content_ratings?.results : data?.release_dates?.results;
+    if (!Array.isArray(list)) return null;
+    for (const country of CERT_COUNTRIES) {
+        const entry = list.find(r => r && r.iso_3166_1 === country);
+        if (!entry) continue;
+        let value = '';
+        if (type === 'tv') value = entry.rating || '';
+        else {
+            // Релизов в стране несколько (премьера, кино, цифровой) — первый с рейтингом
+            const dates = Array.isArray(entry.release_dates) ? entry.release_dates : [];
+            const withCert = dates.find(d => d && String(d.certification || '').trim());
+            value = withCert ? withCert.certification : '';
+        }
+        value = String(value).trim();
+        if (value) return { country, value };
+    }
+    return null;
+}
+
+module.exports = { createTmdbService, pickLogo, pickCertification };
