@@ -11,8 +11,15 @@ function createStatusRoutes(ctx) {
     const catalogs = ctx.services.catalogs;
     const { activeStreams, config } = ctx;
 
+    // Все три маршрута — только администратору. Они отдают адреса потоков
+    // (TorrServer, торрент), полные clientId (по ним читаются чужие таймкоды,
+    // история и настройки), пути на диске и сведения о системе. Были открыты
+    // всем, а при выключенном входе — любому из интернета. Пользуется ими
+    // только админка (/potate), а она шлёт Bearer администратора.
+    const requireAdmin = ctx.middleware.requireAdmin;
+
     // GET /status
-    router.get('/status', asyncHandler(async (req, res) => {
+    router.get('/status', requireAdmin, asyncHandler(async (req, res) => {
         const ffmpegAvailable = await binaries.checkFfmpeg();
         const streams = Array.from(activeStreams.entries()).map(([id, s]) => ({
             id,
@@ -37,7 +44,7 @@ function createStatusRoutes(ctx) {
     }));
 
     // GET /api/status/load
-    router.get('/api/status/load', asyncHandler(async (req, res) => {
+    router.get('/api/status/load', requireAdmin, asyncHandler(async (req, res) => {
         const stats = status.getStorageStats();
         const processLoad = status.getProcessLoad();
         const systemInfo = status.getSystemInfo();
@@ -123,7 +130,7 @@ function createStatusRoutes(ctx) {
     }));
 
     // GET /api/status/quick
-    router.get('/api/status/quick', asyncHandler(async (req, res) => {
+    router.get('/api/status/quick', requireAdmin, asyncHandler(async (req, res) => {
         const os = require('os');
         const processLoad = status.getProcessLoad();
         const systemInfo = status.getSystemInfo();

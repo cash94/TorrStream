@@ -7,16 +7,16 @@ function createTimecodeRoutes(ctx) {
 
     // POST /api/timecode/save
     router.post('/timecode/save', validate(timecodeSaveSchema, 'body'), (req, res) => {
-        const { clientId, hash, fileId, timecode, duration } = req.validated;
-        timecodes.saveTimecode(clientId, hash, fileId, timecode, duration);
+        const { clientId, hash, fileId, timecode, duration, mediaKey } = req.validated;
+        timecodes.saveTimecode(clientId, hash, fileId, timecode, duration, mediaKey);
         res.json({ success: true, message: 'Таймкод сохранен' });
     });
 
     // GET /api/timecode/get
     router.get('/timecode/get', validate(timecodeGetSchema, 'query'), (req, res) => {
         const clientId = req.query.clientId || req.clientId;
-        const { hash, fileId } = req.validated;
-        const data = timecodes.getTimecode(clientId, hash, fileId);
+        const { hash, fileId, mediaKey } = req.validated;
+        const data = timecodes.getTimecode(clientId, hash, fileId, mediaKey);
         if (data) {
             res.json({
                 success: true,
@@ -48,10 +48,13 @@ function createTimecodeRoutes(ctx) {
     router.post('/timecode/batch', validate(timecodeBatchSchema, 'body'), (req, res) => {
         const { hash, fileIds } = req.validated;
         const clientId = req.validated.clientId || req.clientId;
+        // Фильм/серия по файлам — клиент сообщает их, открывая список файлов
+        // раздачи; отсюда же сервер запоминает связь для сохранений без неё
+        const mediaKeys = req.validated.mediaKeys || {};
 
         const results = {};
         for (const fileId of fileIds) {
-            const data = timecodes.getTimecode(clientId, hash, fileId);
+            const data = timecodes.getTimecode(clientId, hash, fileId, mediaKeys[String(fileId)]);
             if (data && data.timecode > 0) {
                 results[fileId] = {
                     timecode: data.timecode,

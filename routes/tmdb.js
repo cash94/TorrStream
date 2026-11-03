@@ -55,6 +55,9 @@ const LOGO_CONCURRENCY = 8;
 // (HOME.FETCH_TIMEOUT_MS). Не успевшие элементы уходят без поля logo, а
 // запросы доделываются в фоне — в кэш подборки и logoCache.
 const LOGO_ATTACH_BUDGET_MS = 4000;
+// Детали из кэша без логотипа: столько ждём его перед ответом (attachDetailLogo).
+// Не успел — карточка открывается с текстом, логотип догрузится в logoCache
+const DETAILS_LOGO_WAIT_MS = 1500;
 
 // ==================== Фильмография актёра ====================
 //
@@ -126,6 +129,28 @@ function createTmdbRoutes(ctx) {
         }
         logoCache.set(key, { logo, ts: Date.now() });
         return logo;
+    }
+
+    /**
+     * Детали из кэша без поля logo → с логотипом (и в кэш). null — логотип не
+     * успел за DETAILS_LOGO_WAIT_MS или зеркало упало: отдать запись как есть.
+     */
+    async function attachDetailLogo(type, id, payload) {
+        let timer;
+        try {
+            const logo = await Promise.race([
+                getLogo(type, id),
+                new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('timeout')), DETAILS_LOGO_WAIT_MS); })
+            ]);
+            const data = JSON.parse(payload);
+            data.logo = logo;
+            tmdb.saveDetailToCache(type, id, data);
+            return data;
+        } catch (e) {
+            return null;
+        } finally {
+            clearTimeout(timer);
+        }
     }
 
     /**
@@ -253,6 +278,15 @@ function createTmdbRoutes(ctx) {
             // запись, попавшая в БД, не обновлялась никогда: у сериала не
             // появлялись новые сезоны, не менялись рейтинг и актёры.
             if (tmdb.isDetailStale(cached.cachedAt)) tmdb.refreshDetailsInBackground(type, id);
+            // Записи из архива и сохранённые до появления поля logo — без
+            // логотипа названия, и карточка-«сцена» показывала текст. Дописываем
+            // его здесь (getLogo со своим кэшем) и сохраняем запись: телевизору
+            // отдельного запроса за логотипом не нужно. Не успели за
+            // DETAILS_LOGO_WAIT_MS — отдаём как есть, без задержки карточки
+            if (cached.payload.indexOf('"logo":') === -1) {
+                const withLogo = await attachDetailLogo(type, id, cached.payload);
+                if (withLogo) return res.json(withLogo);
+            }
             return res.type('json').send(cached.payload);
         }
         try {

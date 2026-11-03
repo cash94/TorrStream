@@ -1,3 +1,6 @@
+// Ключ фильма/серии TMDB: movie:<id> | tv:<id>:<сезон>:<серия> (см. media_timecodes в lib/db.js)
+const MEDIA_KEY_RE = /^(movie:\d{1,10}|tv:\d{1,10}:\d{1,4}:\d{1,5})$/;
+
 function createTimecodesService(ctx) {
     const { repos } = ctx;
 
@@ -5,16 +8,69 @@ function createTimecodesService(ctx) {
     // существовал только потому, что по каталогу файлов нельзя фильтровать.
     // Его заменил WHERE client_id = ? по индексу idx_timecodes_client.
 
-    function getTimecode(clientId, hash, fileId) {
-        return repos.timecodes.get(clientId, hash, fileId);
+    /*
+     * Таймкод по фильму / серии TMDB.
+     *
+     * Свой таймкод у каждой раздачи (hash + fileId) остаётся как был — по нему
+     * работают старые клиенты и прогресс серий. Сверху — общий таймкод фильма
+     * или серии (media_key): его пишет любое сохранение по файлу, про который
+     * известно, что в нём за фильм, а читает любая раздача того же фильма.
+     * Посмотрел 20 минут в 4K — открыл 1080p, и она продолжает с 20-й минуты.
+     *
+     * Что в файле, сообщает клиент (mediaKey в запросе) — сервер запоминает
+     * связь (timecode_links) и дальше узнаёт файл и без подсказки: так в общий
+     * таймкод попадают и сохранения нативного плеера Android, который шлёт
+     * только hash и fileId.
+     */
+    function mediaKeyFor(clientId, hash, fileId, mediaKey) {
+        if (mediaKey && MEDIA_KEY_RE.test(mediaKey)) {
+            if (repos.timecodes.linkedKey(clientId, hash, fileId) !== mediaKey) {
+                repos.timecodes.link(clientId, hash, fileId, mediaKey);
+            }
+            return mediaKey;
+        }
+        return repos.timecodes.linkedKey(clientId, hash, fileId);
     }
 
-    function saveTimecode(clientId, hash, fileId, timecode, duration) {
+    /**
+     * Таймкод файла: свой или общий по фильму/серии — какой свежее. Общий
+     * отдаётся в той же форме, что и свой ({timecode, duration, timestamp}),
+     * так что клиенту без разницы, откуда он.
+     */
+    function getTimecode(clientId, hash, fileId, mediaKey) {
+        const own = repos.timecodes.get(clientId, hash, fileId);
+        const key = mediaKeyFor(clientId, hash, fileId, mediaKey);
+        if (!key) return own;
+        const shared = repos.timecodes.mediaGet(clientId, key);
+        if (!shared) return own;
+        if (own && (own.timestamp || 0) >= (shared.timestamp || 0)) return own;
+        return {
+            clientId, hash, fileId: String(fileId),
+            timecode: shared.timecode, duration: shared.duration, timestamp: shared.timestamp,
+            // Откуда взят: другая раздача того же фильма
+            from: { hash: shared.hash, fileId: shared.fileId }
+        };
+    }
+
+    function saveTimecode(clientId, hash, fileId, timecode, duration, mediaKey) {
         repos.timecodes.save(clientId, hash, fileId, timecode, duration);
+        const key = mediaKeyFor(clientId, hash, fileId, mediaKey);
+        if (key) repos.timecodes.mediaSave(clientId, key, timecode, duration, hash, fileId);
     }
 
+    /**
+     * Удаление — и общего таймкода, если он записан с этого же файла: иначе
+     * удалённый таймкод тут же «вернулся» бы из общего. Записанный с другой
+     * раздачи не трогаем — это другой просмотр.
+     */
     function deleteTimecode(clientId, hash, fileId) {
         repos.timecodes.delete(clientId, hash, fileId);
+        const key = repos.timecodes.linkedKey(clientId, hash, fileId);
+        if (!key) return;
+        const shared = repos.timecodes.mediaGet(clientId, key);
+        if (shared && shared.hash === hash && String(shared.fileId) === String(fileId)) {
+            repos.timecodes.mediaDelete(clientId, key);
+        }
     }
 
     function deleteClientTimecodes(clientId) {
@@ -34,4 +90,4 @@ function createTimecodesService(ctx) {
     };
 }
 
-module.exports = { createTimecodesService };
+module.exports = { createTimecodesService, MEDIA_KEY_RE };
