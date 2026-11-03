@@ -73,6 +73,22 @@ function createTimecodesService(ctx) {
         }
     }
 
+    /**
+     * Где остановились в фильме или сериале — для кнопки «Продолжить» на
+     * главной (ряд «Продолжить просмотр», routes/history.js): раздача, файл,
+     * позиция; у сериала — последняя открытая серия. null — общего таймкода нет
+     * (смотрели до 1.0.56 или раздача не была сопоставлена с фильмом).
+     */
+    function getResume(clientId, mediaType, tmdbId) {
+        if (!/^\d{1,10}$/.test(String(tmdbId))) return null;
+        const m = repos.timecodes.mediaLatest(clientId, mediaType === 'tv' ? 'tv' : 'movie', String(tmdbId));
+        if (!m || !m.hash || !(m.timecode > 0)) return null;
+        const out = { hash: m.hash, fileId: m.fileId, timecode: m.timecode, duration: m.duration || 0, updatedAt: m.timestamp };
+        const ep = /^tv:\d+:(\d+):(\d+)$/.exec(m.mediaKey);
+        if (ep) { out.season = Number(ep[1]); out.episode = Number(ep[2]); }
+        return out;
+    }
+
     function deleteClientTimecodes(clientId) {
         return repos.timecodes.deleteByClient(clientId);
     }
@@ -85,6 +101,7 @@ function createTimecodesService(ctx) {
         getTimecode,
         saveTimecode,
         deleteTimecode,
+        getResume,
         deleteClientTimecodes,
         getClientTimecodes
     };

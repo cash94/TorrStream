@@ -1,4 +1,4 @@
-const version = 'TorrStream.1.0.56';
+const version = 'TorrStream.1.0.57';
 // `TorrStream --version` — проверка новой сборки перед заменой (services/updater.js)
 if (process.argv.includes('--version')) { console.log(version); process.exit(0); }
 const express = require('express');

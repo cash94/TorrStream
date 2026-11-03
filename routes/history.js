@@ -8,13 +8,23 @@ function createHistoryRoutes(ctx) {
     const requireAdmin = ctx.middleware.requireAdmin;
 
     // GET /api/history
+    //
+    // У записи — resume: где остановились (раздача, файл, позиция, серия), из
+    // общих таймкодов фильма/серии (services/timecodes.js). По нему главная
+    // показывает «Продолжить» прямо в баннере, без захода в карточку. Поле есть
+    // только у того, что смотрели с 1.0.56; старые клиенты его не замечают.
     router.get('/history', (req, res) => {
         const clientId = req.clientId;
         const historyData = history.getClientHistory(clientId);
+        const timecodes = ctx.services.timecodes;
+        const list = (historyData.history || []).map((it) => {
+            const resume = timecodes && it ? timecodes.getResume(clientId, it.mediaType, it.tmdbId) : null;
+            return resume ? Object.assign({}, it, { resume }) : it;
+        });
         res.json({
             success: true,
             clientId,
-            history: historyData.history || [],
+            history: list,
             total: (historyData.history || []).length,
             lastUpdated: historyData.lastUpdated,
             timestamp: Date.now()
