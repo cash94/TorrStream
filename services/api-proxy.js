@@ -36,8 +36,12 @@
  *               HTTP-кэш), при ошибке загрузки — со следующего.
  * skipApi     — хост API диапазонов заставок и титров для клиента, так же без
  *               схемы: "tsskip.torrstream.online". Клиент дописывает /v2/media.
+ * subsApi     — хост прокси онлайн-субтитров (TheSubtitleDB, OpenSubtitles;
+ *               конфиг nginx — tools/nginx/tssubs.torrstream.online.conf),
+ *               без схемы: "tssubs.torrstream.online". Пусто или нет поля —
+ *               плеер ходит к ним напрямую; прокси не ответил — тоже напрямую.
  *
- * Клиентская часть (tmdbImages, skipApi) отдаётся телевизорам через
+ * Клиентская часть (tmdbImages, skipApi, subsApi) отдаётся телевизорам через
  * /api/client-config — смена зеркала картинок не требует выкладки фронта.
  *
  * Конфиг перечитывается раз в 6 часов и сразу, если отказали все зеркала TMDB
@@ -88,7 +92,9 @@ const DEFAULTS = Object.freeze({
         'proxy.vokino.pro/image',
         'nmtmdb.duckdns.org'
     ]),
-    skipApi: 'tsskip.torrstream.online'
+    skipApi: 'tsskip.torrstream.online',
+    // Прокси онлайн-субтитров: по умолчанию нет — напрямую
+    subsApi: ''
 });
 
 const ENV_API_KEY = process.env.TMDB_API_KEY || null;
@@ -231,6 +237,14 @@ function parseConfig(raw) {
         else warnings.push(`skipApi: «${raw.skipApi}» не похоже на хост`);
     }
 
+    // Пустая строка — явно выключить прокси субтитров
+    if (raw.subsApi !== undefined) {
+        const empty = raw.subsApi === '' || raw.subsApi === null;
+        const host = empty ? '' : normalizeHostPath(raw.subsApi);
+        if (host !== null) value.subsApi = host;
+        else warnings.push(`subsApi: «${raw.subsApi}» не похоже на хост`);
+    }
+
     return { value, warnings };
 }
 
@@ -285,7 +299,7 @@ function createApiProxyService(ctx) {
         const envNote = ENV_API_KEY ? ' — ключ из TMDB_API_KEY для всех' : '';
         console.log(`🌐 Зеркала TMDB (${source}, режим ${current.tmdbMode}): ${describeMirrors()}${envNote}`);
         console.log(`🌐 Архив деталей TMDB: ${current.tmdbDetails.join(', ')}`);
-        console.log(`🌐 Для клиента: картинки ${current.tmdbImages.join(', ')}; заставки ${current.skipApi}`);
+        console.log(`🌐 Для клиента: картинки ${current.tmdbImages.join(', ')}; заставки ${current.skipApi}; субтитры ${current.subsApi || 'напрямую'}`);
     }
 
     /**
@@ -577,6 +591,7 @@ function createApiProxyService(ctx) {
             tmdbDetails: current.tmdbDetails.slice(),
             tmdbImages: current.tmdbImages.slice(),
             skipApi: current.skipApi,
+            subsApi: current.subsApi,
             loadedAt,
             checkedAt,
             lastError
@@ -587,7 +602,8 @@ function createApiProxyService(ctx) {
     function clientConfig() {
         return {
             tmdbImages: current.tmdbImages.slice(),
-            skipApi: current.skipApi
+            skipApi: current.skipApi,
+            subsApi: current.subsApi
         };
     }
 
