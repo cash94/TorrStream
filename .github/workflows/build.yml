@@ -1,144 +1,203 @@
+# Сборка и выпуск сервера под все системы.
+#
+#   git tag -a v1.0.60 -m "- что нового, пункт" && git push origin v1.0.60
+#
+# Тег v* — выпуск: шесть сборок (Windows x64, Linux x64/arm64/armv7, macOS
+# x64/arm64), каждая запускается и проверяется, затем архивы и
+# TorrStream-version.json уходят в релиз #vidaa репозитория cash94.github.io —
+# оттуда сервер обновляется из админки (services/updater.js). Версия тега
+# должна совпадать с const version в server.js. Пункты «что нового» — строки
+# «- …» из текста тега.
+#
+# Тег ci-* — то же самое, но в пре-релиз ci-test того же репозитория: проверить
+# сборку целиком, не трогая пользователей (updater читает только #vidaa).
+# Запуск вручную (Run workflow) — только сборка, без выкладки.
+#
+# Выкладка в чужой репозиторий — токеном из секрета RELEASE_TOKEN
+# (fine-grained, cash94/cash94.github.io, Contents: Read and write).
 name: Build executables
 
 on:
+  push:
+    tags: ['v*', 'ci-*']
   workflow_dispatch:
 
 jobs:
   build:
+    name: build ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
     strategy:
+      fail-fast: true
       matrix:
         include:
-          - os: windows-latest
-            node: '24'
+          - name: windows-x64
+            os: windows-latest
             target: node24-win-x64
             output: TorrStream-windows-x64.exe
+            entry: server.js
+            run: native
 
-          - os: ubuntu-latest
-            node: '24'
+          - name: linux-x64
+            os: ubuntu-latest
             target: node24-linux-x64
             output: TorrStream-linux-amd64
+            entry: server.js
+            run: native
 
-          - os: macos-latest
-            node: '24'
+          # Чужая архитектура: байткод V8 под неё на этой машине не сделать —
+          # без --fallback-to-source pkg молча выбрасывал такие файлы
+          # зависимостей (в 1.0.59 — 331 файл)
+          - name: linux-arm64
+            os: ubuntu-latest
+            target: node24-linux-arm64
+            output: TorrStream-linux-arm64
+            entry: server.js
+            flags: --public --fallback-to-source
+            run: docker
+            platform: linux/arm64
+
+          # Node 24 под armv7 у pkg нет — Node 22, а node:sqlite в нём только с
+          # флагом: его вшивает "options": ["experimental-sqlite"] из
+          # package.json, поэтому сборка через `pkg .`, а не `pkg server.js`
+          - name: linux-armv7
+            os: ubuntu-latest
+            target: node22-linuxstatic-armv7
+            output: TorrStream-linux-armv7
+            entry: .
+            flags: --public --fallback-to-source
+            run: docker
+            platform: linux/arm/v7
+
+          - name: macos-arm64
+            os: macos-latest
+            target: node24-macos-arm64
+            output: TorrStream-macos-arm64
+            entry: server.js
+            run: native
+
+          # macos-latest — Apple Silicon; x64 собирается и проверяется через Rosetta
+          - name: macos-x64
+            os: macos-latest
             target: node24-macos-x64
             output: TorrStream-macos-x64
+            entry: server.js
+            flags: --fallback-to-source
+            run: rosetta
 
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
+      - uses: actions/setup-node@v4
         with:
-          node-version: ${{ matrix.node }}
+          node-version: '24'
           cache: 'npm'
 
-      - name: Install dependencies
-        run: npm install  # изменено с npm ci
+      - name: Зависимости
+        run: npm install
 
-      - name: Install @yao-pkg/pkg
-        run: npm install -g @yao-pkg/pkg@6.19.0
-
-      - name: Build with pkg
-        run: pkg server.js --targets ${{ matrix.target }} --output ${{ matrix.output }}
-
-      - name: Smoke test executable
-        # Сервер использует node:sqlite — модуль появился только в Node 22 и
-        # стабилизировался к 24, а сборка под чужую платформу не проверяется
-        # ничем на этапе pkg. Ошибка вылезла бы у пользователя при первом
-        # запуске, поэтому родные для раннера сборки запускаем здесь.
-        if: matrix.os != 'macos-latest'
+      - name: Сборка
         shell: bash
-        run: |
-          ./${{ matrix.output }} > boot.log 2>&1 &
-          PID=$!
-          for i in $(seq 1 40); do
-            sleep 1
-            grep -q 'запущен на порту' boot.log && break
-          done
-          kill $PID 2>/dev/null || true
-          cat boot.log
-          grep -q 'запущен на порту' boot.log || { echo '::error::Сборка не стартует'; exit 1; }
-          grep -qi 'ExperimentalWarning' boot.log && { echo '::error::В stderr просочилось ExperimentalWarning'; exit 1; }
-          echo 'OK: сервер поднялся, предупреждений нет'
+        run: npx --yes @yao-pkg/pkg@6.19.0 ${{ matrix.entry }} --targets ${{ matrix.target }} --output ${{ matrix.output }} ${{ matrix.flags }}
 
-      - name: Upload artifact
-        uses: actions/upload-artifact@v4
+      - name: Версия из server.js
+        id: ver
+        shell: bash
+        run: echo "version=$(node -e "console.log(require('fs').readFileSync('server.js','utf8').match(/const version = '([^']+)'/)[1])")" >> "$GITHUB_OUTPUT"
+
+      - name: Rosetta
+        if: matrix.run == 'rosetta'
+        run: /usr/sbin/softwareupdate --install-rosetta --agree-to-license || true
+
+      - name: QEMU
+        if: matrix.run == 'docker'
+        uses: docker/setup-qemu-action@v3
+
+      - name: Проверка запуском
+        shell: bash
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          chmod +x tools/ci-smoke.sh
+          case "${{ matrix.run }}" in
+            native)  tools/ci-smoke.sh "$VERSION" ./${{ matrix.output }} ;;
+            rosetta) tools/ci-smoke.sh "$VERSION" arch -x86_64 ./${{ matrix.output }} ;;
+            docker)  tools/ci-smoke.sh "$VERSION" docker run --rm --init \
+                       --platform ${{ matrix.platform }} -v "$PWD:/w" -w /w \
+                       debian:bookworm-slim ./${{ matrix.output }} ;;
+          esac
+
+      - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.output }}
           path: ${{ matrix.output }}
           compression-level: 0
-          # Бинарники скачиваются сразу после сборки; дольше хранить незачем, а
-          # артефакты приватного репо съедают квоту хранилища Actions (500 МБ)
+          # Артефакты приватного репо съедают квоту хранилища Actions (500 МБ)
           retention-days: 2
 
-  build-macos-arm64:
-    runs-on: macos-14
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: '24'
-          cache: 'npm'
-
-      - name: Install dependencies
-        run: npm install  # изменено с npm ci
-
-      - name: Install @yao-pkg/pkg
-        run: npm install -g @yao-pkg/pkg@6.19.0
-
-      - name: Build for macOS ARM64
-        run: pkg server.js --targets node24-macos-arm64 --output TorrStream-macos-arm64
-
-      - name: Upload artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: TorrStream-macos-arm64
-          path: TorrStream-macos-arm64
-          compression-level: 0
-          # Бинарники скачиваются сразу после сборки; дольше хранить незачем, а
-          # артефакты приватного репо съедают квоту хранилища Actions (500 МБ)
-          retention-days: 2
-
-  build-linux-arm64:
+  publish:
+    needs: build
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.RELEASE_TOKEN }}
+      PAGES_REPO: cash94/cash94.github.io
     steps:
       - uses: actions/checkout@v4
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: '24'
-          cache: 'npm'
-
-      - name: Install dependencies
-        run: npm install  # изменено с npm ci
-
-      - name: Install @yao-pkg/pkg
-        run: sudo npm install -g @yao-pkg/pkg@6.19.0
-
-      - name: Setup QEMU
+      - name: Версия и куда выкладывать
+        id: rel
         run: |
-          sudo apt-get update
-          sudo apt-get install -y qemu-user-static
+          TAG="${GITHUB_REF_NAME}"
+          VERSION=$(node -e "console.log(require('fs').readFileSync('server.js','utf8').match(/const version = '([^']+)'/)[1])")
+          git fetch --force origin "+refs/tags/${TAG}:refs/tags/${TAG}"
+          git tag -l --format='%(contents)' "$TAG" > notes.txt
+          if [[ "$TAG" == v* ]]; then
+            [ "TorrStream.${TAG#v}" = "$VERSION" ] || { echo "::error::Тег $TAG, а в server.js $VERSION"; exit 1; }
+            echo "release=#vidaa" >> "$GITHUB_OUTPUT"
+          else
+            echo "release=ci-test" >> "$GITHUB_OUTPUT"
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "Версия $VERSION → релиз $( [[ "$TAG" == v* ]] && echo '#vidaa' || echo ci-test )"
+          cat notes.txt
 
-      - name: Build for Linux ARM64
-        run: |
-          docker run --rm -v $PWD:/app -w /app node:24-bookworm bash -c "
-            npm install && \
-            npm install -g @yao-pkg/pkg@6.19.0 && \
-            pkg server.js --targets node24-linux-arm64 --output TorrStream-linux-arm64 --public
-          "
-
-      - name: Upload artifact
-        uses: actions/upload-artifact@v4
+      - uses: actions/download-artifact@v4
         with:
-          name: TorrStream-linux-arm64
-          path: TorrStream-linux-arm64
-          compression-level: 0
-          # Бинарники скачиваются сразу после сборки; дольше хранить незачем, а
-          # артефакты приватного репо съедают квоту хранилища Actions (500 МБ)
-          retention-days: 2
+          path: dist
+          merge-multiple: true
+
+      - name: pssuspend.exe из прошлого выпуска
+        run: |
+          gh release download '#vidaa' -R "$PAGES_REPO" -p TorrStream-windows.zip -D prev
+          unzip -o prev/TorrStream-windows.zip pssuspend.exe -d dist
+          ls -la dist
+
+      - name: Архивы и манифест
+        run: |
+          python3 tools/release-manifest.py --dist dist --out release \
+            --version "${{ steps.rel.outputs.version }}" --notes-file notes.txt \
+            --date "$(TZ=Europe/Moscow date +%F)"
+
+      - name: Выкладка
+        env:
+          RELEASE: ${{ steps.rel.outputs.release }}
+        run: |
+          if ! gh release view "$RELEASE" -R "$PAGES_REPO" > /dev/null 2>&1; then
+            [ "$RELEASE" = "ci-test" ] || { echo "::error::Нет релиза $RELEASE"; exit 1; }
+            gh release create ci-test -R "$PAGES_REPO" --prerelease \
+              --title "TorrStream: проверка сборки (не для установки)" \
+              --notes "Сюда CI выкладывает пробные сборки по тегам ci-* в cash94/TorrStream. Обновление сервера отсюда не берётся."
+          fi
+          # Сначала архивы, манифест последним: updater не должен увидеть новую
+          # версию раньше, чем её архивы
+          gh release upload "$RELEASE" -R "$PAGES_REPO" --clobber release/*.zip
+          gh release upload "$RELEASE" -R "$PAGES_REPO" --clobber release/TorrStream-version.json
+
+      - name: Проверка выложенного
+        env:
+          RELEASE: ${{ steps.rel.outputs.release }}
+        run: |
+          mkdir check
+          gh release download "$RELEASE" -R "$PAGES_REPO" -p TorrStream-version.json -D check
+          cmp check/TorrStream-version.json release/TorrStream-version.json
+          echo "OK: в $RELEASE лежит ${{ steps.rel.outputs.version }}"
