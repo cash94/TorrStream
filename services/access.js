@@ -152,6 +152,12 @@ function createAccessService(ctx) {
         return settings().allowLan && isPrivate(ip);
     }
 
+    /** Запрос с самого сервера напрямую (не через обратный прокси) — без оглядки на allowLan. */
+    function isSelf(req) {
+        const { ip, proxied } = clientAddress(req);
+        return isLoopback(ip) && !proxied;
+    }
+
     /** Сессия запроса (кэш на сам запрос) — { userId, login, dataId, role } или null. */
     function session(req) {
         if (req._tsSession !== undefined) return req._tsSession;
@@ -212,6 +218,7 @@ function createAccessService(ctx) {
         settings,
         setSettings,
         isLocal,
+        isSelf,
         session,
         allowed,
         gate,

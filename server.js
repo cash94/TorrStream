@@ -1,4 +1,4 @@
-const version = 'TorrStream.1.0.59';
+const version = 'TorrStream.1.0.60';
 // `TorrStream --version` — проверка новой сборки перед заменой (services/updater.js)
 if (process.argv.includes('--version')) { console.log(version); process.exit(0); }
 const express = require('express');
@@ -58,6 +58,8 @@ const { createApiProxyService } = require('./services/api-proxy.js');
 const { createTmdbService } = require('./services/tmdb.js');
 const { createCatalogsService } = require('./services/catalogs.js');
 const { createCatalogsRoutes } = require('./routes/catalogs.js');
+const { createDiagnosticsService } = require('./services/diagnostics.js');
+const { createDiagnosticsRoutes } = require('./routes/diagnostics.js');
 const { createTmdbRoutes } = require('./routes/tmdb.js');
 const { createTrailerRoutes } = require('./routes/trailers.js');
 const { createSearchSignRoutes } = require('./routes/search-sign.js');
@@ -205,6 +207,7 @@ ctx.services.access = createAccessService(ctx);
 // Очистка старых таймкодов, дорожек и неактивных клиентов (30 дней)
 ctx.services.cleanup = createCleanupService(ctx);
 ctx.services.traffic = createTrafficService(ctx);
+ctx.services.diagnostics = createDiagnosticsService(ctx);
 // Адреса зеркал TMDB (apiproxy.json) — раньше tmdb, который их читает
 ctx.services.apiProxy = createApiProxyService(ctx);
 ctx.services.tmdb = createTmdbService(ctx);
@@ -262,6 +265,7 @@ app.use('/api', createSyncRoutes(ctx));
 app.use('/api', createAccountsRoutes(ctx));
 app.use('/api', createAdminRoutes(ctx));
 app.use('/api', createTrafficRoutes(ctx));
+app.use('/api', createDiagnosticsRoutes(ctx));
 app.use('/api', createCatalogsRoutes(ctx));
 app.use('/api', createTmdbRoutes(ctx));
 app.use('/api', createTrailerRoutes(ctx));
