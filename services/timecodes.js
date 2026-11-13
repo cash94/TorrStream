@@ -27,9 +27,29 @@ function createTimecodesService(ctx) {
             if (repos.timecodes.linkedKey(clientId, hash, fileId) !== mediaKey) {
                 repos.timecodes.link(clientId, hash, fileId, mediaKey);
             }
+            // И при уже известной связи: так чинятся записи, связанные до этой
+            // правки, — следующее открытие карточки или списка файлов
+            adoptOwnTimecode(clientId, hash, fileId, mediaKey);
             return mediaKey;
         }
         return repos.timecodes.linkedKey(clientId, hash, fileId);
+    }
+
+    /*
+     * Клиент назвал фильм/серию файла, а свой таймкод файла свежее общего —
+     * переносим его в общий (то же, что сделало бы saveTimecode при связи). Типичный путь: фильм из поиска. Раздача только что добавлена,
+     * список её файлов клиент ещё не получил и ключа не знает, так что все
+     * сохранения нативного плеера шли без связи и общий таймкод не писали.
+     * Связь приходила позже (карточка, «Мои торренты») — а «Продолжить
+     * просмотр» на главной (getResume) читает только общий и оставался без
+     * позиции, пока фильм не досмотрят ещё раз.
+     */
+    function adoptOwnTimecode(clientId, hash, fileId, mediaKey) {
+        const own = repos.timecodes.get(clientId, hash, fileId);
+        if (!own || !(own.timecode > 0)) return;
+        const shared = repos.timecodes.mediaGet(clientId, mediaKey);
+        if (shared && (shared.timestamp || 0) >= (own.timestamp || 0)) return;
+        repos.timecodes.mediaSave(clientId, mediaKey, own.timecode, own.duration, hash, fileId, own.timestamp);
     }
 
     /**
