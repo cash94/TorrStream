@@ -18,10 +18,12 @@ const { _internals: { clientAddress } } = require('../services/access.js');
 // Samsung: не больше 40 карточек на приложение
 const MAX_TILES = 40;
 const HISTORY_MAX = 15;
-// 2:3 — Samsung ждёт от 167×250 до 240×360; w185 даёт 185×278
-const IMG_SIZE = 'w185';
-// Сам Smart Hub перечитывает раз в 10 минут; expires — запасной повод
-const EXPIRES_SEC = 60 * 60;
+// Формат — точь-в-точь как у VoKino (api.vokino.pro/samsung/recommended),
+// который на Tizen 5.5 (Q70T) работает: постеры с image_ratio «4by3» (с
+// «2by3» на том же ТВ карточки не появились), без expires и position —
+// порядок колонок задаёт порядок sections
+const IMG_RATIO = '4by3';
+const IMG_SIZE = 'w342';
 
 function createSmartHubRoutes(ctx) {
     const router = Router();
@@ -58,7 +60,7 @@ function createSmartHubRoutes(ctx) {
         if (poster && !/^https?:/i.test(poster)) data.poster = poster;
         const t = {
             title: String(title),
-            image_ratio: '2by3',
+            image_ratio: IMG_RATIO,
             image_url: img,
             // У каждой карточки свой: ключ ряда отличает один и тот же фильм
             // в истории и в трендах
@@ -118,20 +120,23 @@ function createSmartHubRoutes(ctx) {
         const trending = await trendingTiles(MAX_TILES - history.length);
 
         const sections = [];
-        if (history.length) sections.push({ title: 'Продолжить просмотр', position: 0, tiles: history });
-        if (trending.length) sections.push({ title: 'В тренде на этой неделе', position: 1, tiles: trending });
+        if (history.length) sections.push({ title: 'Продолжить просмотр', tiles: history });
+        if (trending.length) sections.push({ title: 'В тренде на этой неделе', tiles: trending });
+        smarthub.noteFetch(ip, req.headers['user-agent'], history.length + trending.length);
 
         console.log(`📺 Smart Hub: карточки для ${ip}${clientId ? ` (${clientId})` : ''}: ` +
             `история ${history.length}, тренды ${trending.length} · ${req.headers['user-agent'] || '-'}`);
 
         res.set('Cache-Control', 'no-cache');
-        res.json({ expires: Math.floor(Date.now() / 1000) + EXPIRES_SEC, sections });
+        res.json({ sections });
     }));
 
     router.post('/smarthub/register', (req, res) => {
         const { ip } = clientAddress(req);
         smarthub.register(ip, req.clientId);
-        res.json({ success: true, ip });
+        // Забирал ли Smart Hub карточки с этого IP — видно в «Об устройстве»
+        const f = smarthub.lastFetch(ip);
+        res.json({ success: true, ip, fetchedAt: f ? f.t : null, fetchedTiles: f ? f.n : 0 });
     });
 
     return router;

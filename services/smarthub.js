@@ -26,6 +26,9 @@ const SAVE_DELAY_MS = 60 * 1000;
 function createSmartHubService(ctx) {
     const { repos } = ctx;
     let map = new Map();   // ip -> { c: clientId, t: время отметки }
+    // ip -> { t, ua, n }: когда Smart Hub последний раз забирал карточки с
+    // этого IP. Только в памяти — для строки «Smart Hub» в «Об устройстве»
+    const fetches = new Map();
     let saveTimer = null;
 
     try {
@@ -84,11 +87,23 @@ function createSmartHubService(ctx) {
         return e.c;
     }
 
+    /** Smart Hub с этого IP забрал карточки (n — сколько) */
+    function noteFetch(ip, ua, n) {
+        if (!ip) return;
+        fetches.delete(ip);
+        fetches.set(ip, { t: Date.now(), ua: String(ua || '').slice(0, 200), n: n || 0 });
+        while (fetches.size > MAX_ENTRIES) fetches.delete(fetches.keys().next().value);
+    }
+
+    function lastFetch(ip) {
+        return (ip && fetches.get(ip)) || null;
+    }
+
     function stop() {
         if (saveTimer) { clearTimeout(saveTimer); save(); }
     }
 
-    return { register, clientFor, stop, size: () => map.size };
+    return { register, clientFor, noteFetch, lastFetch, stop, size: () => map.size };
 }
 
 module.exports = { createSmartHubService };
