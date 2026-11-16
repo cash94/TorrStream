@@ -18,39 +18,91 @@ const { _internals: { clientAddress } } = require('../services/access.js');
 // Samsung: не больше 40 карточек на приложение
 const MAX_TILES = 40;
 const HISTORY_MAX = 15;
-// Формат — точь-в-точь как у VoKino (api.vokino.pro/samsung/recommended),
-// который на Tizen 5.5 (Q70T) работает: постеры с image_ratio «4by3» (с
-// «2by3» на том же ТВ карточки не появились), без expires и position —
-// порядок колонок задаёт порядок sections
+// Формат — как у VoKino (api.vokino.pro/samsung/recommended), который на
+// Tizen 5.5 (Q70T) работает: постеры с image_ratio «4by3», без expires и
+// position — порядок колонок задаёт порядок sections
 const IMG_RATIO = '4by3';
 const IMG_SIZE = 'w342';
+
+// Smart Hub на Tizen 5.5 не показывает плитку, если картинка пришла в WebP, а
+// когда WebP у всех — не показывает Preview вовсе (проверено на Q70T). Своё
+// зеркало (tsimg) и часть других отдают WebP всем, кто не попросил JPEG явно,
+// а заголовок Accept у Smart Hub не выбрать. Поэтому для Smart Hub — зеркала,
+// которые отдают JPEG всегда; какое из них живо и всё ещё JPEG — проверяем
+// запросом, как у Smart Hub (Accept: */*).
+const JPEG_IMAGE_HOSTS = ['nl.imagetmdb.com', 'mocha.stull.xyz', 'image.tmdb.org'];
+const PROBE_SIZE = 'w92';
+const PROBE_TIMEOUT_MS = 5000;
+const PROBE_OK_MS = 60 * 60 * 1000;     // нашли — перепроверяем через час
+const PROBE_FAIL_MS = 10 * 60 * 1000;   // не нашли ни одного — через 10 минут
 
 function createSmartHubRoutes(ctx) {
     const router = Router();
     const smarthub = ctx.services.smarthub;
 
-    function imageHost() {
-        let list = [];
-        try { list = ctx.services.apiProxy.clientConfig().tmdbImages || []; } catch (e) { }
-        // Своё зеркало первым в apiproxy.json; запасного у Smart Hub нет —
-        // на битую картинку он карточку просто не покажет
-        return list[0] || 'image.tmdb.org';
+    // Зеркало картинок для Smart Hub (см. JPEG_IMAGE_HOSTS)
+    let jpegHost = JPEG_IMAGE_HOSTS[0];
+    let jpegCheckedAt = 0;
+    let jpegCheckOk = false;
+    let jpegChecking = null;
+
+    async function servesJpeg(host, path) {
+        try {
+            const r = await fetch(`http://${host}/t/p/${PROBE_SIZE}${path}`, {
+                headers: { Accept: '*/*' },
+                signal: AbortSignal.timeout(PROBE_TIMEOUT_MS)
+            });
+            const type = String(r.headers.get('content-type') || '').toLowerCase();
+            try { await r.arrayBuffer(); } catch (e) { }
+            return r.ok && (type.indexOf('image/jpeg') === 0 || type.indexOf('image/png') === 0);
+        } catch (e) {
+            return false;
+        }
+    }
+
+    /** Выбрать зеркало, которое отдаёт этот постер в JPEG (не чаще раза в час). */
+    function ensureJpegHost(samplePath) {
+        if (!samplePath) return Promise.resolve();
+        const age = Date.now() - jpegCheckedAt;
+        if (age < (jpegCheckOk ? PROBE_OK_MS : PROBE_FAIL_MS)) return Promise.resolve();
+        if (!jpegChecking) {
+            jpegChecking = (async () => {
+                let found = null;
+                for (const host of JPEG_IMAGE_HOSTS) {
+                    if (await servesJpeg(host, samplePath)) { found = host; break; }
+                }
+                if (found && found !== jpegHost) console.log(`📺 Smart Hub: картинки JPEG с ${found}`);
+                if (!found) console.warn('⚠️ Smart Hub: ни одно зеркало не отдало JPEG, оставляю ' + jpegHost);
+                if (found) jpegHost = found;
+                jpegCheckOk = !!found;
+                jpegCheckedAt = Date.now();
+            })().finally(() => { jpegChecking = null; });
+        }
+        return jpegChecking;
+    }
+
+    /** Путь постера TMDB («/abc.jpg») или null */
+    function tmdbPath(value) {
+        if (!value || typeof value !== 'string') return null;
+        const v = value.trim();
+        let path;
+        if (/^https?:\/\//i.test(v)) {
+            const m = v.match(/\/t\/p\/[^/]+(\/[^?#]+)(?:[?#].*)?$/i);
+            if (!m) return null;
+            path = m[1];
+        } else {
+            path = v.charAt(0) === '/' ? v : '/' + v;
+        }
+        return /^\/[A-Za-z0-9._-]+$/.test(path) ? path : null;
     }
 
     /** Постер по пути TMDB или по старому полному адресу. Только http(s). */
     function posterUrl(value) {
         if (!value || typeof value !== 'string') return '';
-        const v = value.trim();
-        let path = null;
-        if (/^https?:\/\//i.test(v)) {
-            const m = v.match(/\/t\/p\/[^/]+(\/[^?#]+)(?:[?#].*)?$/i);
-            if (!m) return v;       // не TMDB — какой есть
-            path = m[1];
-        } else {
-            path = v.charAt(0) === '/' ? v : '/' + v;
-        }
-        if (!/^\/[A-Za-z0-9._-]+$/.test(path)) return '';
-        return `http://${imageHost()}/t/p/${IMG_SIZE}${path}`;
+        const path = tmdbPath(value);
+        if (path) return `http://${jpegHost}/t/p/${IMG_SIZE}${path}`;
+        // Не TMDB — какой есть (формат не проверяем)
+        return /^https?:\/\//i.test(value.trim()) ? value.trim() : '';
     }
 
     function tile(section, id, mediaType, title, poster, subtitle) {
@@ -93,14 +145,17 @@ function createSmartHubRoutes(ctx) {
         return out;
     }
 
-    async function trendingTiles(limit) {
-        if (limit <= 0 || typeof ctx.tmdbCollection !== 'function') return [];
-        let items = [];
+    async function trendingItems() {
+        if (typeof ctx.tmdbCollection !== 'function') return [];
         try {
-            items = (await ctx.tmdbCollection('trending_week', 1)).items || [];
+            return (await ctx.tmdbCollection('trending_week', 1)).items || [];
         } catch (e) {
             console.warn('⚠️ Smart Hub: тренды не загрузились:', e.message);
+            return [];
         }
+    }
+
+    function trendingTiles(items, limit) {
         const out = [];
         for (const it of items) {
             if (out.length >= limit) break;
@@ -116,8 +171,12 @@ function createSmartHubRoutes(ctx) {
     router.get('/smarthub/preview', asyncHandler(async (req, res) => {
         const { ip } = clientAddress(req);
         const clientId = smarthub.clientFor(ip);
+        const items = await trendingItems();
+        // Зеркало с JPEG проверяем на настоящем постере из трендов
+        const sample = items.map((it) => it && tmdbPath(it.poster_path)).filter(Boolean)[0];
+        await ensureJpegHost(sample);
         const history = historyTiles(clientId);
-        const trending = await trendingTiles(MAX_TILES - history.length);
+        const trending = trendingTiles(items, MAX_TILES - history.length);
 
         const sections = [];
         if (history.length) sections.push({ title: 'Продолжить просмотр', tiles: history });
