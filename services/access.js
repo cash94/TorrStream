@@ -47,7 +47,9 @@ const PUBLIC_API = [
     '/api/account/recover/check',
     '/api/account/recover/reset',
     '/api/admin/state',
-    '/api/admin/setup'
+    '/api/admin/setup',
+    // Карточки Smart Hub: Samsung ни cookie, ни токена не пришлёт
+    '/api/smarthub/preview'
 ];
 
 function stripV4Mapped(ip) {

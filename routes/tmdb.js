@@ -641,18 +641,20 @@ function createTmdbRoutes(ctx) {
         }
     }));
 
-    // GET /api/tmdb/collection?preset=trending_week&page=1
-    // Ряды главной страницы. Отдаём урезанную проекцию: телевизору нужны только
-    // поля для карточки ряда и баннера, а полный ответ TMDB весит в разы больше.
-    router.get('/tmdb/collection', validate(tmdbCollectionSchema, 'query'), asyncHandler(async (req, res) => {
-        const { preset, page } = req.validated;
+    /**
+     * Подборка TMDB по ключу из TMDB_COLLECTION_PRESETS: { items, cached, stale }.
+     * Нужна и маршруту ниже, и карточкам Smart Hub (routes/smarthub.js — через
+     * ctx.tmdbCollection), поэтому вынесена из обработчика. Не вышло и кэша
+     * нет — бросает ошибку.
+     */
+    async function loadCollection(preset, pageNum) {
         const cfg = TMDB_COLLECTION_PRESETS[preset];
-        const pageNum = page ? parseInt(page, 10) || 1 : 1;
+        if (!cfg) throw new Error(`нет подборки ${preset}`);
         const cacheKey = `${preset}:${pageNum}`;
 
         const cached = collectionCache.get(cacheKey);
         if (cached && Date.now() - cached.ts < COLLECTION_CACHE_TTL_MS) {
-            return res.json({ success: true, preset, cached: true, items: cached.items });
+            return { items: cached.items, cached: true };
         }
 
         let url = `${cfg.path}?language=ru-RU&page=${pageNum}`;
@@ -688,13 +690,28 @@ function createTmdbRoutes(ctx) {
 
             await attachLogos(items);
             collectionCache.set(cacheKey, { ts: Date.now(), items });
-            res.json({ success: true, preset, cached: false, items });
+            return { items, cached: false };
         } catch (error) {
             console.error(`❌ Ошибка TMDB прокси (подборка ${preset}):`, error.message);
             // Просроченный кэш лучше пустого ряда
-            if (cached) {
-                return res.json({ success: true, preset, cached: true, stale: true, items: cached.items });
-            }
+            if (cached) return { items: cached.items, cached: true, stale: true };
+            throw error;
+        }
+    }
+    ctx.tmdbCollection = loadCollection;
+
+    // GET /api/tmdb/collection?preset=trending_week&page=1
+    // Ряды главной страницы. Отдаём урезанную проекцию: телевизору нужны только
+    // поля для карточки ряда и баннера, а полный ответ TMDB весит в разы больше.
+    router.get('/tmdb/collection', validate(tmdbCollectionSchema, 'query'), asyncHandler(async (req, res) => {
+        const { preset, page } = req.validated;
+        const pageNum = page ? parseInt(page, 10) || 1 : 1;
+        try {
+            const r = await loadCollection(preset, pageNum);
+            const out = { success: true, preset, cached: r.cached, items: r.items };
+            if (r.stale) out.stale = true;
+            res.json(out);
+        } catch (error) {
             res.status(502).json({ success: false, error: 'Ошибка при запросе к TMDB', details: error.message });
         }
     }));

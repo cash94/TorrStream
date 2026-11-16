@@ -1,4 +1,4 @@
-const version = 'TorrStream.1.0.61';
+const version = 'TorrStream.1.0.62';
 // `TorrStream --version` — проверка новой сборки перед заменой (services/updater.js)
 if (process.argv.includes('--version')) { console.log(version); process.exit(0); }
 const express = require('express');
@@ -38,7 +38,9 @@ const createClientIdMiddleware = require('./middleware/client-id.js');
 const { createProbeService } = require('./services/probe.js');
 const { createClientsService } = require('./services/clients.js');
 const { createHistoryService } = require('./services/history.js');
+const { createSmartHubService } = require('./services/smarthub.js');
 const { createHistoryRoutes } = require('./routes/history.js');
+const { createSmartHubRoutes } = require('./routes/smarthub.js');
 const { createClientsRoutes } = require('./routes/clients.js');
 const { createTimecodesService } = require('./services/timecodes.js');
 const { createMediaPrefsService } = require('./services/media-prefs.js');
@@ -198,6 +200,7 @@ ctx.version = version;
 ctx.services.probe = createProbeService(ctx);
 ctx.services.clients = createClientsService(ctx);
 ctx.services.history = createHistoryService(ctx);
+ctx.services.smarthub = createSmartHubService(ctx);
 ctx.services.timecodes = createTimecodesService(ctx);
 ctx.services.mediaPrefs = createMediaPrefsService(ctx);
 ctx.services.sync = createSyncService(ctx);
@@ -268,6 +271,7 @@ app.use('/api', createTrafficRoutes(ctx));
 app.use('/api', createDiagnosticsRoutes(ctx));
 app.use('/api', createCatalogsRoutes(ctx));
 app.use('/api', createTmdbRoutes(ctx));
+app.use('/api', createSmartHubRoutes(ctx));
 app.use('/api', createTrailerRoutes(ctx));
 app.use('/api', createSearchSignRoutes(ctx));
 app.use(createStatusRoutes(ctx));
@@ -346,6 +350,7 @@ function shutdown() {
   ctx.services.status.stop();
   ctx.services.catalogs.stop();
   ctx.services.clients.stop();
+  ctx.services.smarthub.stop();
   ctx.services.updater.stop();
   // Останавливает таймеры очистки и убивает активные ffmpeg: иначе они
   // переживали сервер и продолжали писать сегменты
