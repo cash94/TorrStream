@@ -10,8 +10,9 @@ const { _internals: { clientAddress } } = require('../services/access.js');
  *                               ни cookie, ни токена не пришлёт.
  * POST /api/smarthub/register — фронтенд на телевизоре: «этот IP — мой».
  *
- * Слева «Продолжить просмотр» (история учётки этого IP), справа «В тренде на
- * этой неделе». Карточка открывается в приложении событием appcontrol с
+ * Первым на экране «Продолжить просмотр» (история учётки этого IP), за ним «В
+ * тренде на этой неделе»; в массиве sections они идут наоборот — см. ниже.
+ * Карточка открывается в приложении событием appcontrol с
  * PAYLOAD = action_data — формат тот же, что читает js/tizen-preview.js.
  */
 
@@ -178,9 +179,12 @@ function createSmartHubRoutes(ctx) {
         const history = historyTiles(clientId);
         const trending = trendingTiles(items, MAX_TILES - history.length);
 
+        // Smart Hub выводит секции в обратном порядке: последняя в массиве
+        // оказывается первой на экране. Поэтому «Продолжить просмотр», которое
+        // должно идти первым, кладём в конец (на телевизоре было наоборот)
         const sections = [];
-        if (history.length) sections.push({ title: 'Продолжить просмотр', tiles: history });
         if (trending.length) sections.push({ title: 'В тренде на этой неделе', tiles: trending });
+        if (history.length) sections.push({ title: 'Продолжить просмотр', tiles: history });
         smarthub.noteFetch(ip, req.headers['user-agent'], history.length + trending.length);
 
         console.log(`📺 Smart Hub: карточки для ${ip}${clientId ? ` (${clientId})` : ''}: ` +
