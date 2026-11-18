@@ -1,4 +1,4 @@
-const version = 'TorrStream.1.0.65';
+const version = 'TorrStream.1.0.66';
 // `TorrStream --version` — проверка новой сборки перед заменой (services/updater.js)
 if (process.argv.includes('--version')) { console.log(version); process.exit(0); }
 const express = require('express');
@@ -480,7 +480,10 @@ async function startServer() {
     moduleLoader.attach(app, {
       APP_DIR, CACHE_DIR, HLS_DIR, version,
       activeStreams: ctx.activeStreams, formatBytes, getClientId: (req) => ctx.services.clients.getClientId(req), getLocalIpAddress: ctx.services.status.getLocalIpAddress,
-      tmdbGet: (pathAndQuery) => ctx.services.apiProxy.tmdbGet(pathAndQuery)
+      tmdbGet: (pathAndQuery) => ctx.services.apiProxy.tmdbGet(pathAndQuery),
+      // ctx.db и ctx.auth модулей (module-loader.js)
+      moduleData: ctx.repos.moduleData,
+      session: (req) => ctx.services.access.session(req)
     });
     startTorrServerIfExists();
     console.log(`version: ${version}`);

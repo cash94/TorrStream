@@ -6,6 +6,17 @@ const http = require('http');
 const crypto = require('crypto');
 const vm = require('vm');
 
+// ==================== ХРАНИЛИЩЕ МОДУЛЕЙ (ctx.db) ====================
+//
+// Песочнице не дают fs: модуль не может ни писать файлы, ни открыть свою БД.
+// Вместо этого — ключ-значение в общей БД сервера (таблица module_data), у
+// каждого модуля своё пространство. Пределы — чтобы ошибка модуля (запись в
+// цикле) не раздула БД сервера.
+const MODULE_DB_KEY_MAX = 200;              // символов в ключе
+const MODULE_DB_VALUE_MAX = 64 * 1024;      // байт JSON на одно значение
+const MODULE_DB_MAX_ROWS = 100000;          // записей на модуль
+const MODULE_DB_LIST_MAX = 1000;            // записей за один list()
+
 class ModuleLoader {
     constructor(options = {}) {
         this.modulesDir = options.modulesDir || path.join(require('os').homedir(), '.videoloop-server', 'modules');
@@ -358,6 +369,17 @@ class ModuleLoader {
             // Без него модули зашивали себе зеркало, и когда оно умирало,
             // умирали вместе с ним (kinopoisk-collections и tsapi.hnar.online).
             tmdbGet: typeof ctx.tmdbGet === 'function' ? ctx.tmdbGet : null,
+            // Хранилище модуля в БД сервера (см. _createModuleDb) — null на
+            // сервере без таблицы module_data (до 1.0.66)
+            db: this._createModuleDb(name),
+            // Кто вошёл: ctx.auth.user(req) → { id, login, role } или null.
+            // Сессия — та же, что у сервера (cookie ts_auth или Bearer)
+            auth: {
+                user: (req) => {
+                    const s = typeof ctx.session === 'function' ? ctx.session(req) : null;
+                    return s ? { id: s.userId, login: s.login, role: s.role || 'user' } : null;
+                }
+            },
             // Логгер
             log: this._createScopedConsole(name),
             // Регистрация cleanup-хуков
@@ -368,6 +390,86 @@ class ModuleLoader {
                     entry._destroyHooks.push(fn);
                 }
             },
+        };
+    }
+
+    /**
+     * ctx.db модуля: ключ-значение в БД сервера, значения — JSON.
+     *
+     *   get(key)            → значение или null
+     *   set(key, value)     → записать (заменить)
+     *   add(key, value)     → записать, только если ключа нет: true/false.
+     *                         Для «один раз» (голос, отметка): проверка и запись
+     *                         одним запросом, без гонки двух запросов
+     *   delete(key)         → true, если ключ был
+     *   list(prefix, {limit, offset}) → [{ key, value, updatedAt }] по ключу
+     *   count(prefix)       → сколько ключей с префиксом
+     *   transaction(fn)     → fn() целиком или ничего (fn синхронная)
+     *
+     * Все вызовы синхронные (node:sqlite). Ошибка проверки — исключение.
+     */
+    _createModuleDb(name) {
+        const store = this.context && this.context.moduleData;
+        if (!store) return null;
+
+        const checkKey = (key) => {
+            if (typeof key !== 'string' || !key || key.length > MODULE_DB_KEY_MAX) {
+                throw new Error(`ctx.db: ключ — строка от 1 до ${MODULE_DB_KEY_MAX} символов`);
+            }
+            return key;
+        };
+        const encode = (value) => {
+            if (value === undefined) throw new Error('ctx.db: значение undefined');
+            const text = JSON.stringify(value);
+            if (Buffer.byteLength(text) > MODULE_DB_VALUE_MAX) {
+                throw new Error(`ctx.db: значение больше ${MODULE_DB_VALUE_MAX / 1024} КБ`);
+            }
+            return text;
+        };
+        const decode = (text) => {
+            try { return JSON.parse(text); } catch (e) { return null; }
+        };
+        const checkRoom = () => {
+            if (store.countAll(name) >= MODULE_DB_MAX_ROWS) {
+                throw new Error(`ctx.db: у модуля уже ${MODULE_DB_MAX_ROWS} записей`);
+            }
+        };
+
+        return {
+            get(key) {
+                const row = store.get(name, checkKey(key));
+                return row ? decode(row.value) : null;
+            },
+            set(key, value) {
+                checkKey(key);
+                const text = encode(value);
+                if (!store.get(name, key)) checkRoom();
+                store.set(name, key, text);
+            },
+            add(key, value) {
+                checkKey(key);
+                const text = encode(value);
+                if (store.get(name, key)) return false;
+                checkRoom();
+                return store.add(name, key, text);
+            },
+            delete(key) {
+                return store.delete(name, checkKey(key));
+            },
+            list(prefix, opts) {
+                prefix = typeof prefix === 'string' ? prefix : '';
+                const limit = Math.max(1, Math.min(MODULE_DB_LIST_MAX, parseInt(opts && opts.limit, 10) || 100));
+                const offset = Math.max(0, parseInt(opts && opts.offset, 10) || 0);
+                return store.list(name, prefix, limit, offset)
+                    .map((r) => ({ key: r.key, value: decode(r.value), updatedAt: r.updatedAt }));
+            },
+            count(prefix) {
+                return store.count(name, typeof prefix === 'string' ? prefix : '');
+            },
+            transaction(fn) {
+                if (typeof fn !== 'function') throw new Error('ctx.db.transaction: нужна функция');
+                return store.transaction(fn);
+            }
         };
     }
 
