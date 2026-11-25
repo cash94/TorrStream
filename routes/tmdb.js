@@ -34,6 +34,10 @@ const COLLECTION_ITEMS_LIMIT = 20;
 // Тот же горизонт, что и у клиентского кэша в IndexedDB (3 дня): несколько
 // телевизоров в одной сети не должны дёргать зеркало каждый своим запросом.
 const COLLECTION_CACHE_TTL_MS = 3 * 24 * 60 * 60 * 1000;
+// Подборки главной (loadCollection) обновляются раз в сутки. Ответ несёт age —
+// сколько мс записи кэша: home.js отсчитывает свои 24 ч от него, а не от
+// момента запроса, иначе подборка могла бы устареть на двое суток.
+const HOME_COLLECTION_TTL_MS = 24 * 60 * 60 * 1000;
 // Ограничен по размеру: ключ включает номер страницы из запроса
 const collectionCache = new LRUCache(200);
 
@@ -653,8 +657,8 @@ function createTmdbRoutes(ctx) {
         const cacheKey = `${preset}:${pageNum}`;
 
         const cached = collectionCache.get(cacheKey);
-        if (cached && Date.now() - cached.ts < COLLECTION_CACHE_TTL_MS) {
-            return { items: cached.items, cached: true };
+        if (cached && Date.now() - cached.ts < HOME_COLLECTION_TTL_MS) {
+            return { items: cached.items, cached: true, age: Date.now() - cached.ts };
         }
 
         let url = `${cfg.path}?language=ru-RU&page=${pageNum}`;
@@ -690,11 +694,11 @@ function createTmdbRoutes(ctx) {
 
             await attachLogos(items);
             collectionCache.set(cacheKey, { ts: Date.now(), items });
-            return { items, cached: false };
+            return { items, cached: false, age: 0 };
         } catch (error) {
             console.error(`❌ Ошибка TMDB прокси (подборка ${preset}):`, error.message);
             // Просроченный кэш лучше пустого ряда
-            if (cached) return { items: cached.items, cached: true, stale: true };
+            if (cached) return { items: cached.items, cached: true, stale: true, age: Date.now() - cached.ts };
             throw error;
         }
     }
@@ -708,7 +712,7 @@ function createTmdbRoutes(ctx) {
         const pageNum = page ? parseInt(page, 10) || 1 : 1;
         try {
             const r = await loadCollection(preset, pageNum);
-            const out = { success: true, preset, cached: r.cached, items: r.items };
+            const out = { success: true, preset, cached: r.cached, age: r.age, items: r.items };
             if (r.stale) out.stale = true;
             res.json(out);
         } catch (error) {
