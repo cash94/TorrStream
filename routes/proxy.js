@@ -163,6 +163,30 @@ function createProxyRoutes(ctx) {
         }
     }));
 
+    // GET /wasm-audio-worker.js — прямой файл через WASM в браузере
+    // (public/js/wasm-playback.js). Так же, как воркеры выше: воркеру нужен
+    // свой адрес страницы. Сборку libav.js (js/wasm-audio/, 3,5 МБ) он сам
+    // берёт с зеркала — через сервер её не гоняем
+    router.get('/wasm-audio-worker.js', asyncHandler(async (req, res) => {
+        if (req.query.local === '1') {
+            res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+            return sendLocalFile(res, path.join(publicDir, 'js', 'wasm-audio-worker.js'))
+                .then(function (ok) {
+                    if (!ok && !res.headersSent) res.status(404).send('// нет public/js/wasm-audio-worker.js');
+                });
+        }
+        try {
+            const code = await fetchMirror('https://cash94.github.io/msx/js/wasm-audio-worker.js');
+            res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+            res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+            res.send(code);
+        } catch (error) {
+            console.error('WASM worker proxy error:', error.message);
+            const ok = await sendLocalFile(res, path.join(publicDir, 'js', 'wasm-audio-worker.js'));
+            if (!ok && !res.headersSent) res.status(502).send('// Worker unavailable');
+        }
+    }));
+
     // GET /potate
     // ?local=1 — локальная public/potate.html (отладка, как у «/»); зеркало
     // недоступно — тоже она, а не главная страница приложения
