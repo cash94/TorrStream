@@ -663,6 +663,9 @@ function createTmdbRoutes(ctx) {
 
         let url = `${cfg.path}?language=ru-RU&page=${pageNum}`;
         if (cfg.query) url += `&${cfg.query}`;
+        // У зеркал свой HTTP-кэш. Новый ключ раз в сутки UTC не даёт
+        // дневному обновлению подборки перечитать старый ответ зеркала.
+        if (preset === 'trending_week') url += `&_ts_day=${Math.floor(Date.now() / HOME_COLLECTION_TTL_MS)}`;
 
         try {
             console.log(`🔍 Прокси запрос к TMDB (подборка ${preset}): ${url}`);
