@@ -179,12 +179,9 @@ function createSmartHubRoutes(ctx) {
         const history = historyTiles(clientId);
         const trending = trendingTiles(items, MAX_TILES - history.length);
 
-        // Smart Hub выводит секции в обратном порядке: последняя в массиве
-        // оказывается первой на экране. Поэтому «Продолжить просмотр», которое
-        // должно идти первым, кладём в конец (на телевизоре было наоборот)
         const sections = [];
-        if (trending.length) sections.push({ title: 'В тренде на этой неделе', tiles: trending });
         if (history.length) sections.push({ title: 'Продолжить просмотр', tiles: history });
+        if (trending.length) sections.push({ title: 'В тренде на этой неделе', tiles: trending });
         smarthub.noteFetch(ip, req.headers['user-agent'], history.length + trending.length);
 
         console.log(`📺 Smart Hub: карточки для ${ip}${clientId ? ` (${clientId})` : ''}: ` +
