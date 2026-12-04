@@ -38,7 +38,7 @@ function createHistoryService(ctx) {
             var delay = dayStart + DAY_MS - now;
             if (!popular || popular.updatedAt < dayStart || popular.updatedAt > now) {
                 try {
-                    var items = ctx.db.prepare([
+                    var items = ctx.db.db.prepare([
                         'SELECT CAST(tmdb_id AS INTEGER) AS id, media_type,',
                         "MAX(NULLIF(title, '')) AS title, MAX(NULLIF(poster_path, '')) AS poster_path",
                         'FROM history WHERE watched_at BETWEEN ? AND ?',
