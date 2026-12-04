@@ -7,6 +7,13 @@ function createHistoryRoutes(ctx) {
     const history = ctx.services.history;
     const requireAdmin = ctx.middleware.requireAdmin;
 
+    router.get('/history/popular-weekly', function (req, res) {
+        var snapshot = history.getPopular();
+        res.set('Cache-Control', 'no-store');
+        if (!snapshot) return res.status(503).json({ success: false });
+        res.json(snapshot);
+    });
+
     // GET /api/history
     //
     // У записи — resume: где остановились (раздача, файл, позиция, серия), из

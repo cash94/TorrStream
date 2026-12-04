@@ -1,4 +1,4 @@
-const version = 'TorrStream.1.0.70';
+const version = 'TorrStream.1.0.71';
 // `TorrStream --version` — проверка новой сборки перед заменой (services/updater.js)
 if (process.argv.includes('--version')) { console.log(version); process.exit(0); }
 const express = require('express');
@@ -356,6 +356,7 @@ function shutdown() {
   // переживали сервер и продолжали писать сегменты
   ctx.services.hls.stop();
   try {
+    ctx.services.history.stopPopular();
     ctx.db.close();
   } catch (e) {
     console.error('Ошибка закрытия БД:', e.message);
@@ -416,6 +417,7 @@ async function startServer() {
   // только перед catalogs.initialize(): тот может сразу пойти за архивом
   // деталей TMDB, и адрес архива к этому моменту должен быть уже из конфига.
   // load() не бросает и ограничен 5 с — старт он не сорвёт.
+  ctx.services.history.startPopular(APP_DIR);
   const apiProxyReady = ctx.services.apiProxy.load();
 
   console.log('🔍 Проверка FFmpeg...');
