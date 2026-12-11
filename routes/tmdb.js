@@ -2,7 +2,7 @@ const { Router } = require('express');
 const fs = require('fs');
 const path = require('path');
 const { pipeline } = require('stream/promises');
-const { tmdbSearchSchema, tmdbIdSchema, tmdbSeasonSchema, tmdbPersonSchema, tmdbCollectionPartsSchema, tmdbCollectionSchema, validate } = require('../lib/validation');
+const { tmdbSearchSchema, tmdbIdSchema, tmdbSeasonSchema, tmdbPersonSchema, tmdbCollectionPartsSchema, tmdbCollectionSchema, tmdbDiscoverSchema, validate } = require('../lib/validation');
 const asyncHandler = require('../lib/async-handler.js');
 const { LRUCache } = require('../lib/lru-cache.js');
 const { pickLogo, pickCertification } = require('../services/tmdb.js');
@@ -40,6 +40,11 @@ const COLLECTION_CACHE_TTL_MS = 3 * 24 * 60 * 60 * 1000;
 const HOME_COLLECTION_TTL_MS = 24 * 60 * 60 * 1000;
 // Ограничен по размеру: ключ включает номер страницы из запроса
 const collectionCache = new LRUCache(200);
+
+// Подборки discover для расширений (/api/tmdb/discover): сутки, как ряды
+// главной. Ключ — весь набор фильтров, поэтому размер ограничен.
+const DISCOVER_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+const discoverCache = new LRUCache(300);
 
 // ==================== Логотип названия ====================
 //
@@ -706,6 +711,59 @@ function createTmdbRoutes(ctx) {
         }
     }
     ctx.tmdbCollection = loadCollection;
+
+    // GET /api/tmdb/discover?type=tv&with_networks=213&sort_by=popularity.desc&page=1
+    // Подборки TMDB discover для расширений (TS.tmdb.discover в extensions.js,
+    // ряд «Студии»). Путь — discover/<type>, фильтры — только из белого списка
+    // tmdbDiscoverSchema. Ответ — та же проекция, что у /tmdb/collection, без
+    // логотипов (сетке они не нужны), и totalPages для догрузки.
+    router.get('/tmdb/discover', validate(tmdbDiscoverSchema, 'query'), asyncHandler(async (req, res) => {
+        const q = req.validated;
+        const type = q.type;
+        const pageNum = q.page ? Math.max(1, Math.min(500, parseInt(q.page, 10) || 1)) : 1;
+        const filters = [];
+        Object.keys(q).sort().forEach((k) => {
+            if (k === 'type' || k === 'page' || q[k] === undefined) return;
+            filters.push(k + '=' + encodeURIComponent(q[k]));
+        });
+        const cacheKey = type + '?' + filters.join('&') + '#' + pageNum;
+        const cached = discoverCache.get(cacheKey);
+        if (cached && Date.now() - cached.ts < DISCOVER_CACHE_TTL_MS) {
+            return res.json({ success: true, cached: true, items: cached.items, totalPages: cached.totalPages });
+        }
+
+        let url = `discover/${type}?language=ru-RU&page=${pageNum}`;
+        if (filters.length) url += '&' + filters.join('&');
+        try {
+            const response = await apiProxy.tmdbGet(url);
+            if (!response.ok) throw new Error(`HTTP ${response.status}`);
+            const data = await response.json();
+            const results = Array.isArray(data && data.results) ? data.results : [];
+            const items = [];
+            for (const raw of results) {
+                if (!raw || !raw.poster_path) continue;
+                items.push({
+                    id: raw.id,
+                    media_type: type,
+                    title: raw.title || raw.name || '',
+                    poster_path: raw.poster_path,
+                    vote_average: typeof raw.vote_average === 'number' ? raw.vote_average : null,
+                    release_date: raw.release_date || raw.first_air_date || null,
+                    backdrop_path: raw.backdrop_path || null,
+                    overview: raw.overview || '',
+                    genre_ids: Array.isArray(raw.genre_ids) ? raw.genre_ids.slice(0, 4) : []
+                });
+            }
+            const totalPages = Math.min(500, parseInt(data && data.total_pages, 10) || 1);
+            discoverCache.set(cacheKey, { ts: Date.now(), items, totalPages });
+            res.json({ success: true, cached: false, items, totalPages });
+        } catch (error) {
+            console.error(`❌ Ошибка TMDB прокси (discover ${type}):`, error.message);
+            // Просроченный кэш лучше пустой сетки
+            if (cached) return res.json({ success: true, cached: true, stale: true, items: cached.items, totalPages: cached.totalPages });
+            res.status(502).json({ success: false, error: 'Ошибка при запросе к TMDB', details: error.message });
+        }
+    }));
 
     // GET /api/tmdb/collection?preset=trending_week&page=1
     // Ряды главной страницы. Отдаём урезанную проекцию: телевизору нужны только
