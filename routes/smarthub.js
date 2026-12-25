@@ -11,7 +11,7 @@ const { _internals: { clientAddress } } = require('../services/access.js');
  * POST /api/smarthub/register — фронтенд на телевизоре: «этот IP — мой».
  *
  * Первым на экране «Продолжить просмотр» (история учётки этого IP), за ним «В
- * тренде на этой неделе»; в массиве sections они идут наоборот — см. ниже.
+ * тренде на этой неделе»; порядок задаёт position (по возрастанию).
  * Карточка открывается в приложении событием appcontrol с
  * PAYLOAD = action_data — формат тот же, что читает js/tizen-preview.js.
  */
@@ -20,8 +20,8 @@ const { _internals: { clientAddress } } = require('../services/access.js');
 const MAX_TILES = 40;
 const HISTORY_MAX = 15;
 // Формат — как у VoKino (api.vokino.pro/samsung/recommended), который на
-// Tizen 5.5 (Q70T) работает: постеры с image_ratio «4by3», без expires и
-// position — порядок колонок задаёт порядок sections
+// Tizen 5.5 (Q70T) работает: постеры с image_ratio «4by3», без expires.
+// position у рядов — наше: без него Smart Hub показывал ряды в обратном порядке
 const IMG_RATIO = '4by3';
 const IMG_SIZE = 'w342';
 
@@ -180,8 +180,8 @@ function createSmartHubRoutes(ctx) {
         const trending = trendingTiles(items, MAX_TILES - history.length);
 
         const sections = [];
-        if (history.length) sections.push({ title: 'Продолжить просмотр', tiles: history });
-        if (trending.length) sections.push({ title: 'В тренде на этой неделе', tiles: trending });
+        if (history.length) sections.push({ title: 'Продолжить просмотр', position: 0, tiles: history });
+        if (trending.length) sections.push({ title: 'В тренде на этой неделе', position: 1, tiles: trending });
         smarthub.noteFetch(ip, req.headers['user-agent'], history.length + trending.length);
 
         console.log(`📺 Smart Hub: карточки для ${ip}${clientId ? ` (${clientId})` : ''}: ` +
