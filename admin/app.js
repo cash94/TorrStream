@@ -138,8 +138,18 @@
 
   // ==================== СЕРВЕР ====================
 
+  // Вход держится на cookie и на токене в заголовке: сайт, открытый и по http, и
+  // по https, свою защищённую cookie по http не отдаёт и заменить не позволяет
+  var TOKEN_KEY = 'torrstream_admin_token', token = '';
+  try { token = localStorage.getItem(TOKEN_KEY) || ''; } catch (e) { }
+  function keepToken(t) {
+    token = t || '';
+    try { if (token) localStorage.setItem(TOKEN_KEY, token); else localStorage.removeItem(TOKEN_KEY); } catch (e) { }
+  }
+
   function api(path, method, body) {
     var o = { method: method || 'GET', credentials: 'same-origin', cache: 'no-store', headers: { 'X-TorrStream-Admin': '1' } };
+    if (token) o.headers.Authorization = 'Bearer ' + token;
     if (body !== undefined) { o.headers['Content-Type'] = 'application/json'; o.body = JSON.stringify(body); }
     return fetch(path, o).then(function (r) {
       return r.json().catch(function () { return {}; }).then(function (d) {
@@ -921,7 +931,7 @@
     tabsEl = h('nav', { cls: 'tabs', 'aria-label': 'Быстрый переход' });
     mainEl = h('main', { cls: 'main', id: 'main' });
     fill(document.getElementById('app'), h('div', { cls: 'shell' }, h('div', { cls: 'side' }, logo(), navEl,
-      h('div', { cls: 'who' }, h('b', { 'aria-hidden': 'true' }, me.login.charAt(0)), h('span', { title: 'Вы вошли как ' + me.login }, me.login), button('Выйти', function () { return api('/api/account/logout', 'POST', {}).then(start); }, 'link'))), mainEl, tabsEl));
+      h('div', { cls: 'who' }, h('b', { 'aria-hidden': 'true' }, me.login.charAt(0)), h('span', { title: 'Вы вошли как ' + me.login }, me.login), button('Выйти', function () { return api('/api/account/logout', 'POST', {}).then(function () { keepToken(''); return start(); }); }, 'link'))), mainEl, tabsEl));
     show();
     api('/api/admin/update').then(function (d) { updateReady = !!d.available; if (navEl) drawNav(); }, function () { });
   }
@@ -938,6 +948,7 @@
         var body = { login: login.value.trim(), password: pass.value, code: code.value };
         return (first ? api('/api/admin/setup', 'POST', body) : api('/api/account/login', 'POST', { login: body.login, password: body.password })).then(function (d) {
           if (!first && d.role !== 'admin') throw new Error('Учётная запись ' + d.login + ' не управляет сервером. Войдите под администратором.');
+          keepToken(d.token);
           if (d.recoveryCode) {
             dialog('Код восстановления пароля', function (close) {
               return [h('p', null, 'Запишите его: по нему вы зададите новый пароль, если забудете этот. Больше он не покажется.'), h('p', { cls: 'code' }, d.recoveryCode),
@@ -951,7 +962,9 @@
 
   function start() {
     timers.splice(0).forEach(clearInterval);
-    return fetch('/api/admin/state', { credentials: 'same-origin', cache: 'no-store' }).then(function (r) { return r.json(); }).then(function (d) {
+    return api('/api/admin/state').then(function (d) {
+      // Токен устарел — может подойти cookie
+      if (!d.user && token) { keepToken(''); return start(); }
       state = d;
       me = d.user && d.user.role === 'admin' ? d.user : null;
       if (me) shell(); else { mainEl = navEl = null; gate(!d.hasAdmin); }
