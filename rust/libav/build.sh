@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Сборка статических libav* для сервера: ./build.sh <цель> <папка с исходниками FFmpeg 7.1>
 # Цели: windows-x64 (Visual Studio Build Tools), linux-x64, linux-arm64, linux-armv7 (zig cc),
-# macos-x64, macos-arm64 (Xcode), android-arm64, android-armv7 (NDK=<папка NDK>, Android 7+).
+# macos-x64, macos-arm64 (Xcode), android-arm64, android-armv7, android-x64 (NDK=<папка NDK>, Android 7+).
 # Собираются только части под LGPL: разбор файлов, HLS/fMP4, звук в AAC, субтитры в WebVTT.
 # Сети внутри нет: файл читает сам сервер (src/av.rs).
 set -e
@@ -31,6 +31,7 @@ elif [[ $T = android-* ]]; then
   B=$(echo "$NDK"/toolchains/llvm/prebuilt/*/bin)
   case $T in
     android-arm64) A=aarch64 C=aarch64-linux-android24-clang ;;
+    android-x64) A=x86_64 C=x86_64-linux-android24-clang ;; # только для эмулятора
     android-armv7) A=arm C=armv7a-linux-androideabi24-clang X="--cpu=armv7-a --enable-neon" ;; *) echo "неизвестная цель $T"; exit 1 ;;
   esac
   ./configure --prefix="$PWD/out" --enable-cross-compile --target-os=android --arch=$A --cc="$B/$C" --host-cc="${HOST_CC:-cc}" \
