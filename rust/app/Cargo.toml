@@ -37,6 +37,10 @@ zip = { version = "2", default-features = false, features = ["deflate"] }
 rquickjs = { version = "0.9", features = ["loader"] }
 socket2 = "0.6"
 
+# распределитель musl не возвращает память системе после больших ответов
+[target.'cfg(target_env = "musl")'.dependencies]
+mimalloc = { version = "0.1", default-features = false }
+
 # готовых описаний QuickJS под Android и armv7 в rquickjs нет
 [target.'cfg(any(target_os = "android", target_arch = "arm"))'.dependencies]
 rquickjs = { version = "0.9", features = ["loader", "bindgen"] }

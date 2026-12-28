@@ -149,6 +149,10 @@ async fn stop_signal() {
     }
 }
 
+#[cfg(target_env = "musl")]
+#[global_allocator]
+static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 #[tokio::main]
 async fn main() {
     if std::env::args().any(|a| a == "--version") { println!("{}", config::VERSION); return; }
