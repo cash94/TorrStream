@@ -1,8 +1,9 @@
 # TorrStream
 
 Сервер для просмотра торрентов на телевизорах (Hisense Vidaa, Samsung Tizen, LG webOS, Android TV) и в браузере.
-Работает поверх [TorrServer](https://github.com/YouROK/TorrServer): TorrServer качает торрент, TorrStream при необходимости перекодирует его в HLS.
-Кроме того, сервер отдаёт каталоги и данные TMDB, хранит таймкоды и историю просмотра, синхронизирует устройства.
+Работает поверх [TorrServer](https://github.com/YouROK/TorrServer): TorrServer качает торрент, а TorrStream отдаёт каталоги с описаниями, хранит историю просмотра и при необходимости готовит видео так, чтобы его сыграл телевизор.
+
+С версии 2.0.0 сервер написан на Rust: один файл, без Node.js и ffmpeg рядом. [Последняя версия и что в ней нового](https://github.com/cash94/TorrStream/releases/latest)
 
 ```
  Телевизор / браузер / Android-приложение
@@ -22,13 +23,13 @@
   - Детали TMDB (описание, актёры, сезоны) кэшируются в SQLite и обновляются в фоне. Архив кэша можно выгрузить.
   - Запросы к TMDB идут через зеркала из `apiproxy.json`: `api.themoviedb.org` доступен не везде.
 - **Таймкоды и история.** Позиция просмотра общая для всех клиентов: начал на телевизоре — продолжил в браузере или на Android. Выбранная озвучка и субтитры тоже запоминаются.
-- **Синхронизация устройств** по коду.
+- **Аккаунты.** История и настройки аккаунта видны только тому, кто в него вошёл. Устройства можно связать и без аккаунта, по коду.
+- **Админка** `/potate`: кто сейчас онлайн, потоки, устройства, каталоги, модули, трафик, настройки. Работает и с телефона.
 - **Модули** подгружаются из реестра без обновления сервера: трейлеры, подборки Кинопоиска, пропуск заставок (skip-intro) и т. д. (см. ниже).
-- **Служебное.** Учёт трафика по клиентам, тест скорости до TorrServer.
 
 ## Установка
 
-Сервер — один файл, ffmpeg и Node.js рядом не нужны. Сборки лежат в [релизах](https://github.com/cash94/TorrStream/releases):
+**1. Скачайте файл** для своей системы из [последнего релиза](https://github.com/cash94/TorrStream/releases/latest):
 
 | Система | Файл |
 |---|---|
@@ -37,9 +38,26 @@
 | macOS Apple Silicon / Intel | `TorrStream-macos-arm64` / `-x64` |
 | Android 7+ arm64 / armv7 | `TorrStream-android-arm64` / `-armv7` (программа для Termux или adb, не APK) |
 
-На macOS сборку нужно снять с карантина: `xattr -d com.apple.quarantine TorrStream-macos-arm64`.
+Сборки для Android на устройствах ещё не проверены.
 
-После запуска в консоли появится адрес вида `http://192.168.1.10:3000`. Его вводят в приложении TorrStream или в MSX на телевизоре.
+**2. Запустите.** В Windows — двойным щелчком, в Linux, macOS и Termux — из терминала:
+
+```bash
+chmod +x TorrStream-linux-amd64
+./TorrStream-linux-amd64
+```
+
+На macOS сначала снимите карантин: `xattr -d com.apple.quarantine TorrStream-macos-arm64`.
+
+**3. Запустите TorrServer** версии MatriX (проверено с MatriX.150). Если он лежит по пути из `TORRSERVER_PATH`, TorrStream запустит его сам.
+
+**4. Подключите телевизор.** В консоли сервера появится адрес вида `http://192.168.1.10:3000`. Введите его в приложении TorrStream или в MSX.
+
+**5. Создайте администратора** на странице `http://192.168.1.10:3000/potate`. Из домашней сети достаточно логина и пароля, снаружи понадобится код из консоли сервера.
+
+### Обновление с 1.x
+
+Остановите сервер, замените файл и запустите снова. База остаётся прежней, вернуться на 1.x можно так же. На всякий случай сохраните копию папки `~/.videoloop-server`.
 
 ## Переменные окружения
 
@@ -92,8 +110,11 @@ server.js, lib/, middleware/, routes/, services/, workers/
 ```
 
 Клиенты хранятся в других репозиториях:
-- веб-клиент — в `cash94.github.io/msx`;
-- Android-приложение — в [cash94/TorrStream-Android](https://github.com/cash94/TorrStream-Android).
+- веб-клиент — [cash94.github.io/msx](https://github.com/cash94/cash94.github.io/tree/main/msx);
+- Android TV и телефоны — [TorrStream-Android](https://github.com/cash94/TorrStream-Android);
+- Samsung Tizen — [TorrStream-Tizen](https://github.com/cash94/TorrStream-Tizen);
+- LG webOS — [TorrStream-webOS](https://github.com/cash94/TorrStream-webOS);
+- Hisense Vidaa — [TorrStream-Vidaa](https://github.com/cash94/TorrStream-Vidaa).
 
 ## Сборка
 
@@ -104,7 +125,7 @@ bash rust/libav/build.sh linux-x64 <папка с исходниками FFmpeg>
 cd rust/app && LIBAV_DIR=<та же папка> cargo build --release
 ```
 
-Все системы собирает workflow `Build executables`: тег `v2.0.N` создаёт релиз, ручной запуск — только сборки. Версия задаётся в `rust/app/src/config.rs`.
+Все системы собирает workflow `Build executables`: тег `v*` создаёт релиз, ручной запуск — только сборки. Версия задаётся в `rust/app/src/config.rs`.
 
 ## FFmpeg
 
