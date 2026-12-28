@@ -37,8 +37,8 @@ zip = { version = "2", default-features = false, features = ["deflate"] }
 rquickjs = { version = "0.9", features = ["loader"] }
 socket2 = "0.6"
 
-# готовых описаний QuickJS под Android в rquickjs нет
-[target.'cfg(target_os = "android")'.dependencies]
+# готовых описаний QuickJS под Android и armv7 в rquickjs нет
+[target.'cfg(any(target_os = "android", target_arch = "arm"))'.dependencies]
 rquickjs = { version = "0.9", features = ["loader", "bindgen"] }
 
 [build-dependencies]
