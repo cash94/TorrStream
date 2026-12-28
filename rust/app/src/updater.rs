@@ -39,7 +39,10 @@ fn right_binary(b: &[u8]) -> bool {
         _ => false,
     }
 }
-fn exe() -> PathBuf { std::env::current_exe().unwrap_or_default() }
+/// Путь запоминается при запуске: в Linux после переименования файла
+/// current_exe указывает уже на «.old»
+static EXE: LazyLock<PathBuf> = LazyLock::new(|| std::env::current_exe().unwrap_or_default());
+fn exe() -> PathBuf { EXE.clone() }
 fn with(p: &Path, ext: &str) -> PathBuf { let mut s = p.as_os_str().to_owned(); s.push(ext); s.into() }
 
 fn mode() -> &'static str {
@@ -215,6 +218,7 @@ fn restart(c: &Arc<Ctx>) {
     tokio::spawn(async move { tokio::time::sleep(Duration::from_millis(800)).await; crate::shutdown(&c); std::process::exit(0); });
 }
 pub fn start(c: Arc<Ctx>) {
+    LazyLock::force(&EXE);
     if mode() == "source" || !crate::online() { return; }
     let _ = std::fs::remove_file(with(&exe(), ".new"));
     tokio::spawn(async move {
