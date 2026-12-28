@@ -1,0 +1,18 @@
+[request]
+method = "OPTIONS"
+path = "/api/history"
+
+[request.headers]
+access-control-request-method = "GET"
+origin = "https://evil.example"
+
+[response]
+status = 200
+optional_headers = []
+
+[response.headers]
+allow = "GET,HEAD"
+content-type = "text/html; charset=utf-8"
+etag = "[..]"
+vary = "Accept-Encoding"
+x-content-type-options = "nosniff"

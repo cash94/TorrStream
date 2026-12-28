@@ -1,0 +1,15 @@
+[request]
+method = "GET"
+path = "/msx/icon.png"
+
+[response]
+status = 302
+optional_headers = []
+
+[response.headers]
+access-control-allow-credentials = "true"
+access-control-expose-headers = "Content-Length, Content-Range, X-Content-Duration"
+content-type = "text/plain; charset=utf-8"
+location = "https://cash94.github.io/msx/favicon.ico"
+vary = "Origin, Accept, Accept-Encoding"
+x-content-type-options = "nosniff"

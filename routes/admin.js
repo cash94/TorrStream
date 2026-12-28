@@ -3,13 +3,6 @@ const os = require('os');
 const { AccountError } = require('../services/accounts.js');
 const { autoLimitMb } = require('../lib/hls-store.js');
 
-/** IP клиента для лимита попыток — так же, как в routes/accounts.js. */
-function clientIp(req) {
-    let ip = req.headers['x-forwarded-for'] || req.ip || (req.connection && req.connection.remoteAddress) || 'unknown';
-    if (ip.includes(',')) ip = ip.split(',')[0].trim();
-    return ip.replace(/^::ffff:/, '');
-}
-
 /**
  * Вход по паролю и админка: состояние входа для приложения, первичная
  * настройка, пользователи и переключатели доступа (services/access.js).
@@ -18,6 +11,7 @@ function createAdminRoutes(ctx) {
     const router = Router();
     const accounts = ctx.services.accounts;
     const access = ctx.services.access;
+    const guard = ctx.services.guard;
     const requireAdmin = access.requireAdmin;
 
     const fail = (res, e) => {
@@ -67,6 +61,8 @@ function createAdminRoutes(ctx) {
             setupCodeRequired: !hasAdmin && access.setupCodeRequired(req),
             authEnabled: s.authEnabled,
             allowLan: s.allowLan,
+            // Адреса своих прокси — только администратору
+            trustedProxies: (me(req) || {}).role === 'admin' ? s.trustedProxies : undefined,
             local: access.isLocal(req),
             user: me(req)
         });
@@ -75,12 +71,10 @@ function createAdminRoutes(ctx) {
     // POST /api/admin/setup  { login, password, code? } — первый администратор
     router.post('/admin/setup', handle(async (req) => {
         const b = req.body || {};
-        if (!access.checkSetupCode(req, b.code)) {
-            throw new AccountError('bad_setup_code', 'Неверный код из журнала сервера', 403);
-        }
         const r = await accounts.adminSetup({
             login: String(b.login || ''), password: String(b.password || ''),
-            ip: clientIp(req), userAgent: req.headers['user-agent']
+            codeOk: access.checkSetupCode(req, b.code),
+            ip: guard.addressOf(req), userAgent: req.headers['user-agent']
         });
         access.refreshSetupCode();
         return r;
@@ -108,6 +102,9 @@ function createAdminRoutes(ctx) {
     router.delete('/admin/users/:id', requireAdmin, handle((req) =>
         accounts.adminDeleteUser(Number(req.params.id), access.session(req).userId)));
 
+    // GET /api/admin/online — кто обращался к API за последние минуты
+    router.get('/admin/online', requireAdmin, handle(() => ctx.services.online.state()));
+
     // GET /api/admin/cleanup — итог последней очистки; POST — очистить сейчас
     router.get('/admin/cleanup', requireAdmin, handle(() => ({
         retentionDays: ctx.services.cleanup.RETENTION_DAYS,
@@ -124,7 +121,12 @@ function createAdminRoutes(ctx) {
         const patch = {};
         if (typeof b.authEnabled === 'boolean') patch.authEnabled = b.authEnabled;
         if (typeof b.allowLan === 'boolean') patch.allowLan = b.allowLan;
-        return access.setSettings(patch);
+        if (Array.isArray(b.trustedProxies)) patch.trustedProxies = b.trustedProxies.map((s) => String(s).trim()).filter(Boolean).slice(0, 50);
+        try {
+            return access.setSettings(patch);
+        } catch (e) {
+            throw new AccountError('bad_value', e.message, 400);
+        }
     }));
 
     // GET /api/admin/hls-cache — кэш HLS в памяти: настройка, лимит, занято
@@ -206,8 +208,7 @@ function createAdminRoutes(ctx) {
     // устройства: по нему приложение TorrStream Server на Android выбирает
     // момент для автоустановки обновления
     router.get('/server/streams', (req, res) => {
-        const ip = String(req.socket.remoteAddress || '').replace(/^::ffff:/, '');
-        if (ip !== '127.0.0.1' && ip !== '::1') return res.status(403).json({ error: 'Только локально' });
+        if (!access.isSelf(req)) return res.status(403).json({ error: 'Только локально' });
         res.json({ active: ctx.activeStreams.size });
     });
 

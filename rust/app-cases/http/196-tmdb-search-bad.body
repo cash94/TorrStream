@@ -1,0 +1,1 @@
+{"success":false,"error":"Validation error","details":[{"field":"query","message":"Too small: expected string to have >=1 characters"},{"field":"type","message":"Invalid option: expected one of \"movie\"|\"tv\""}]}

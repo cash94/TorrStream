@@ -1,0 +1,1 @@
+{"success":false,"error":"Validation error","details":[{"field":"tmdbId","message":"Invalid input"},{"field":"title","message":"Invalid input: expected string, received undefined"},{"field":"mediaType","message":"Invalid option: expected one of \"movie\"|\"tv\""}]}

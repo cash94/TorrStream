@@ -1,0 +1,20 @@
+[request]
+method = "OPTIONS"
+path = "/api/history"
+
+[request.headers]
+access-control-request-method = "GET"
+origin = "https://cash94.github.io"
+
+[response]
+status = 204
+optional_headers = []
+
+[response.headers]
+access-control-allow-credentials = "true"
+access-control-allow-headers = "Origin, X-Requested-With, Content-Type, Accept, Range, Authorization"
+access-control-allow-methods = "GET, POST, PUT, DELETE, OPTIONS"
+access-control-allow-origin = "https://cash94.github.io"
+access-control-expose-headers = "Content-Length, Content-Range, X-Content-Duration"
+vary = "Origin"
+x-content-type-options = "nosniff"

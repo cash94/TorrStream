@@ -187,20 +187,6 @@ function createProxyRoutes(ctx) {
         }
     }));
 
-    // GET /potate
-    // ?local=1 — локальная public/potate.html (отладка, как у «/»); зеркало
-    // недоступно — тоже она, а не главная страница приложения
-    router.get('/potate', asyncHandler(async (req, res) => {
-        res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
-        res.setHeader('Content-Type', 'text/html; charset=utf-8');
-        if (req.query.local === '1') {
-            const ok = await sendLocalFile(res, path.join(publicDir, 'potate.html'));
-            if (!ok && !res.headersSent) res.status(404).send('нет public/potate.html');
-            return;
-        }
-        await sendMirrorOrLocal(res, 'https://cash94.github.io/msx/potate.html', path.join(publicDir, 'potate.html'), 'text/html; charset=utf-8');
-    }));
-
     // GET /api/version
     router.get('/api/version', (req, res) => {
         res.json({ version });

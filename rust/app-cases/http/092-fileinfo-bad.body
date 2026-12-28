@@ -1,0 +1,1 @@
+{"success":false,"error":"Validation error","details":[{"field":"hash","message":"Invalid input: expected string, received undefined"},{"field":"fileId","message":"Invalid input: expected string, received undefined"}]}

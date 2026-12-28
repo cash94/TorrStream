@@ -53,7 +53,7 @@ function createCatalogsRoutes(ctx) {
         res.setHeader('ETag', entry.etag);
         res.setHeader('Last-Modified', new Date(entry.updatedAt).toUTCString());
         res.setHeader('Cache-Control', 'no-cache');
-        res.setHeader('Vary', 'Accept-Encoding');
+        res.vary('Accept-Encoding');
         if (req.headers['if-none-match'] === entry.etag) return res.status(304).end();
 
         res.setHeader('Content-Type', 'application/json; charset=utf-8');

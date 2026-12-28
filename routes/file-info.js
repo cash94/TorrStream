@@ -5,15 +5,16 @@ const asyncHandler = require('../lib/async-handler.js');
 function createFileInfoRoutes(ctx) {
     const router = Router();
     const fileInfo = ctx.services.fileInfo;
+    const urlCheck = (req) => (url) => ctx.services.guard.checkUpstream(req, url);
 
     // GET /api/file/info
     router.get('/file/info', validate(fileInfoSchema, 'query'), asyncHandler(async (req, res) => {
         const { hash, fileId } = req.validated;
         const clientId = req.query.clientId || req.clientId;
         try {
-            res.json(await fileInfo.getInfo(hash, fileId, clientId));
+            res.json(await fileInfo.getInfo(hash, fileId, clientId, urlCheck(req)));
         } catch (e) {
-            if (e.status === 400) return res.status(400).json({ error: e.message });
+            if (e.status === 400 || e.status === 403) return res.status(e.status).json({ error: e.message });
             throw e;
         }
     }));
@@ -48,7 +49,7 @@ function createFileInfoRoutes(ctx) {
         let info = null;
         let fileInfoError = null;
         try {
-            info = await fileInfo.getInfo(hash, fileId, clientId);
+            info = await fileInfo.getInfo(hash, fileId, clientId, urlCheck(req));
         } catch (e) {
             fileInfoError = e.message;
             console.warn(`⚠️ [prepare ${hash}/${fileId}] ${e.message}`);

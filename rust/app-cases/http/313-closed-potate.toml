@@ -1,0 +1,22 @@
+[request]
+method = "GET"
+path = "/potate"
+
+[request.headers]
+x-forwarded-for = "8.8.8.8"
+
+[response]
+status = 200
+optional_headers = []
+
+[response.headers]
+access-control-allow-credentials = "true"
+access-control-expose-headers = "Content-Length, Content-Range, X-Content-Duration"
+cache-control = "no-cache"
+content-security-policy = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'; require-trusted-types-for 'script'"
+content-type = "text/html; charset=utf-8"
+etag = "[..]"
+referrer-policy = "no-referrer"
+vary = "Origin, Accept-Encoding"
+x-content-type-options = "nosniff"
+x-frame-options = "DENY"

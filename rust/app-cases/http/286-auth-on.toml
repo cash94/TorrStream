@@ -1,0 +1,22 @@
+[request]
+method = "POST"
+path = "/api/admin/settings"
+body = '{"authEnabled":true,"allowLan":false}'
+
+[request.headers]
+authorization = "Bearer aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+content-type = "application/json"
+
+[response]
+status = 200
+optional_headers = []
+
+[response.headers]
+access-control-allow-credentials = "true"
+access-control-expose-headers = "Content-Length, Content-Range, X-Content-Duration"
+content-type = "application/json; charset=utf-8"
+etag = "[..]"
+referrer-policy = "no-referrer"
+vary = "Origin, Accept-Encoding"
+x-content-type-options = "nosniff"
+x-frame-options = "DENY"

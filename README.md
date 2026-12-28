@@ -8,7 +8,7 @@
  Телевизор / браузер / Android-приложение
             │  веб-клиент (cash94.github.io/msx)
             ▼
-   TorrStream  :3000  ── ffmpeg / ffprobe / yt-dlp
+   TorrStream  :3000  (Rust, libav внутри)
             │
             ▼
    TorrServer  :8090
@@ -16,7 +16,7 @@
 
 ## Что умеет
 
-- **HLS-перекодирование на лету.** То, что телевизор не играет сам (HEVC, DTS, AC3, MKV), проходит через ffmpeg. Работают перемотка, выбор аудиодорожки и субтитры. Сегменты по возможности пишутся на RAM-диск. На паузе ffmpeg приостанавливается: на Windows через `pssuspend`.
+- **HLS на лету.** То, что телевизор не играет сам (DTS, AC3, MKV), сервер перекладывает в fMP4, звук переводит в AAC; видео не перекодируется. Работают перемотка, выбор аудиодорожки и субтитры. На поток уходит не больше 100 МБ памяти.
 - **Каталоги и TMDB.**
   - Подборки фильмов и сериалов обновляются по расписанию.
   - Детали TMDB (описание, актёры, сезоны) кэшируются в SQLite и обновляются в фоне. Архив кэша можно выгрузить.
@@ -24,47 +24,22 @@
 - **Таймкоды и история.** Позиция просмотра общая для всех клиентов: начал на телевизоре — продолжил в браузере или на Android. Выбранная озвучка и субтитры тоже запоминаются.
 - **Синхронизация устройств** по коду.
 - **Модули** подгружаются из реестра без обновления сервера: трейлеры, подборки Кинопоиска, пропуск заставок (skip-intro) и т. д. (см. ниже).
-- **Служебное.** YouTube через yt-dlp, учёт трафика по клиентам, тест скорости до TorrServer.
+- **Служебное.** Учёт трафика по клиентам, тест скорости до TorrServer.
 
 ## Установка
 
-Готовые сборки лежат в релизе [`#vidaa`](https://github.com/cash94/cash94.github.io/releases/tag/%23vidaa) репозитория `cash94.github.io`:
+Сервер — один файл, ffmpeg и Node.js рядом не нужны. Сборки лежат в [релизах](https://github.com/cash94/TorrStream/releases):
 
-| Архив | Внутри |
+| Система | Файл |
 |---|---|
-| `TorrStream-windows.zip` | `TorrStream-windows-x64.exe`, `pssuspend.exe` |
-| `TorrStream-linux.zip` | `TorrStream-linux-amd64`, `TorrStream-linux-arm64` |
-| `TorrStream-macos.zip` | `TorrStream-macos-x64`, `TorrStream-macos-arm64` |
+| Windows x64 | `TorrStream-windows-x64.exe` |
+| Linux x64 / arm64 / armv7 | `TorrStream-linux-amd64` / `-arm64` / `-armv7` |
+| macOS Apple Silicon / Intel | `TorrStream-macos-arm64` / `-x64` |
+| Android 7+ arm64 / armv7 | `TorrStream-android-arm64` / `-armv7` (программа для Termux или adb, не APK) |
 
-Устанавливать удобнее скриптами из того же репозитория:
-
-| Система | Скрипт |
-|---|---|
-| Windows | `TorrStream_install.bat`, обновление — `TorrStream_update.bat` |
-| Linux | `install_vidaa.sh` |
-| macOS | `install_macos_vidaa.sh` |
-
-Сборка под Apple Silicon выходит неподписанной. `install_macos_vidaa.sh` подписывает её ad-hoc через `codesign`.
+На macOS сборку нужно снять с карантина: `xattr -d com.apple.quarantine TorrStream-macos-arm64`.
 
 После запуска в консоли появится адрес вида `http://192.168.1.10:3000`. Его вводят в приложении TorrStream или в MSX на телевизоре.
-
-## Запуск из исходников
-
-Нужен **Node.js 24+**: сервер использует встроенный `node:sqlite`.
-
-```bash
-npm ci
-npm start
-```
-
-Где сервер по умолчанию ищет внешние программы:
-
-| Система | ffmpeg, ffprobe, yt-dlp | TorrServer |
-|---|---|---|
-| Windows | `C:\Vidaa\ffmpeg` | `C:\Vidaa\TorrServer-windows-amd64.exe` |
-| Linux и macOS | `/opt/Vidaa/ffmpeg` | `/opt/Vidaa/TorrServer` |
-
-Пути меняются переменными окружения.
 
 ## Переменные окружения
 
@@ -73,27 +48,16 @@ npm start
 | `PORT` | `3000` | порт сервера |
 | `TORRSTREAM_HOME` | `~/.videoloop-server` | рабочая папка: база, модули, кэши |
 | `TORRSTREAM_DB` | `$TORRSTREAM_HOME/videoloop.db` | файл SQLite |
-| `HLS_DIR` | RAM-диск, если есть (см. ниже), иначе `$TORRSTREAM_HOME/hls` | сегменты HLS |
-| `VIDAA_BIN_DIR` | `C:\Vidaa\ffmpeg` / `/opt/Vidaa/ffmpeg` | папка с ffmpeg, ffprobe, yt-dlp, pssuspend |
-| `FFMPEG_PATH`, `FFPROBE_PATH`, `YT_DLP_PATH` | из `VIDAA_BIN_DIR` | пути к отдельным программам |
-| `PSSUSPEND_PATH` | из `VIDAA_BIN_DIR` | только Windows: пауза ffmpeg |
-| `TORRSERVER_PATH` | см. выше | исполняемый файл TorrServer |
-| `TMDB_API_KEY` | берётся из `apiproxy.json` | свой ключ TMDB |
+| `HLS_DIR` | `$TORRSTREAM_HOME/hls` | сегменты, которым не хватило памяти |
+| `TORRSTREAM_STREAM_MB` | `100` | память на один поток |
+| `TORRSTREAM_MAX_STREAMS` | `24` | сколько потоков сразу; `0` — выключить воспроизведение через сервер |
+| `TORRSTREAM_TRUSTED_PROXIES` | — | адреса своего nginx, если он на другом компьютере |
+| `TORRSERVER_PATH` | `C:\Vidaa\TorrServer-windows-amd64.exe` / `/opt/Vidaa/TorrServer` | исполняемый файл TorrServer |
 | `API_PROXY_CONFIG_URL` | `https://cash94.github.io/apiproxy.json` | зеркала TMDB и адреса внешних API |
-| `TMDB_CACHE_REFRESH` | — | `1` — обновить кэш TMDB при старте |
-| `TORRSTREAM_ADMIN_TOKEN` | `videoloop-admin` | токен служебных запросов (заголовок `x-admin-token`); **на публичном сервере поменять обязательно** |
-
-Какой RAM-диск ищется для HLS:
-
-| Система | RAM-диск |
-|---|---|
-| Windows | `R:\TorrStreamHLS` |
-| macOS | `/Volumes/VidaaRAMDisk`; если его нет, сервер пробует создать |
-| Linux | `/mnt/hls-ram` (tmpfs) |
 
 ## Модули
 
-`module-loader.js` каждые 30 минут читает реестр `https://cash94.github.io/registry.json`. Новые модули он ставит в `$TORRSTREAM_HOME/modules`, установленные обновляет. Модуль выполняется в песочнице `vm` с ограниченным набором глобальных объектов.
+Сервер каждые 30 минут читает реестр `https://cash94.github.io/registry.json`. Новые модули он ставит в `$TORRSTREAM_HOME/modules`, установленные обновляет. Модуль выполняется в QuickJS с ограниченным набором глобальных объектов.
 
 Исходники модулей лежат в `cash94.github.io/torrstream-modules/<имя>/module.js`. Чтобы выпустить новую версию:
 1. поднять `version` в реестре;
@@ -112,46 +76,36 @@ npm start
 | Устройства | `/sync/create`, `/sync/verify`, `/clients`, `/client/config` |
 | Служебное | `/api/version`, `/status`, `/api/status/quick`, `/traffic/*`, `/api/speedtest/*`, `/apiproxy/status`, `/apiproxy/reload`, `/msx/start.json` |
 
-- Запросы, которые меняют общие данные (синхронизация деталей TMDB, перезагрузка `apiproxy`), требуют заголовок `x-admin-token`.
-- Входные данные проверяются схемами zod в `lib/validation.js`.
+- Служебные запросы доступны только администратору. Админка — `/potate`.
 - `fileId` принимается и строкой, и числом: Android-приложение шлёт число.
 
 ## Структура
 
 ```
-server.js          точка входа: Express, маршруты, выбор папки HLS, запуск
-module-loader.js   загрузка и обновление модулей из реестра
-windows-pause.js   пауза/возобновление процесса ffmpeg на Windows (pssuspend)
-lib/               конфигурация, SQLite (db, repositories), валидация, LRU-кэш
-middleware/        client-id, учёт трафика, require-admin, обработчик ошибок
-routes/            HTTP-маршруты — тонкий слой над services/
-services/          логика: HLS, TMDB, каталоги, таймкоды, синхронизация, прокси API
-workers/           worker_threads: загрузка каталогов, импорт TMDB
+rust/app/      сервер 2.x на Rust, карта модулей — rust/MAP.md
+rust/libav/    сборка библиотек FFmpeg
+rust/replay/   сверка ответов с сервером 1.x
+admin/         админка, вшита в сервер
+test/          проверки безопасности и API
+server.js, lib/, middleware/, routes/, services/, workers/
+               сервер 1.x на Node.js, с ним сверяется 2.x
 ```
 
 Клиенты хранятся в других репозиториях:
 - веб-клиент — в `cash94.github.io/msx`;
 - Android-приложение — в [cash94/TorrStream-Android](https://github.com/cash94/TorrStream-Android).
 
-## Сборка релиза
+## Сборка
 
-Сборщик — [pkg](https://github.com/yao-pkg/pkg) (`@yao-pkg/pkg@6.19.0`), цель — Node 24.
-
-Сборка под Windows:
+Нужны Rust и библиотеки FFmpeg 7.1.3 под ту же систему:
 
 ```bash
-npx -y @yao-pkg/pkg@6.19.0 server.js --targets node24-win-x64 --output dist/TorrStream-windows-x64.exe
+bash rust/libav/build.sh linux-x64 <папка с исходниками FFmpeg>
+cd rust/app && LIBAV_DIR=<та же папка> cargo build --release
 ```
 
-Linux и macOS собираются на Windows кросс-сборкой, байткод при этом нужно отключить — иначе сборка не идёт:
+Все системы собирает workflow `Build executables`: тег `v2.0.N` создаёт релиз, ручной запуск — только сборки. Версия задаётся в `rust/app/src/config.rs`.
 
-```bash
-npx -y @yao-pkg/pkg@6.19.0 server.js --no-bytecode --public --public-packages '*' \
-  --targets node24-linux-x64 --output dist/TorrStream-linux-amd64
-```
+## FFmpeg
 
-Так же собираются `linux-arm64`, `macos-x64` и `macos-arm64`.
-
-Workflow `Build executables` в Actions запускается вручную: собирает бинарники на родных платформах и проверяет, что они запускаются. Артефакты хранятся 2 дня — квота приватного репозитория небольшая.
-
-Версия задаётся в `server.js` (`const version = 'TorrStream.1.0.N'`). Она должна совпадать с `currentVersion` в `msx/js/config.js` клиента, иначе клиент покажет «Требуется обновить TorrStream».
+В сервер вкомпонованы библиотеки [FFmpeg](https://ffmpeg.org) под LGPL 2.1+, без частей GPL. Их исходники лежат в каждом релизе, настройки сборки — в `rust/libav/build.sh`. Собрать сервер с изменённым FFmpeg можно командами выше.

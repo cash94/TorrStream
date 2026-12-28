@@ -214,13 +214,15 @@ function createUpdaterService(ctx) {
             if (!asset || !asset.zip || !asset.file || !asset.sha256) throw new Error(`В релизе нет сборки для ${platformKey()}`);
 
             await fs.promises.mkdir(updateDir, { recursive: true });
-            zipPath = path.join(updateDir, asset.zip);
+            zipPath = path.join(updateDir, path.basename(asset.zip));
             const zipUrl = asset.url || new URL(asset.zip, MANIFEST_URL).href;
+            if (!/^https:/i.test(zipUrl)) throw new Error('Сборка должна скачиваться по https');
+            if (!asset.zipSha256) throw new Error('В описании версии нет контрольной суммы архива');
             state.step = `Скачиваю ${state.latest}`;
             state.progress = 0;
             await download(zipUrl, zipPath, asset.zipSize);
             state.progress = -1;
-            if (asset.zipSha256 && await sha256File(zipPath) !== asset.zipSha256) {
+            if (await sha256File(zipPath) !== asset.zipSha256) {
                 throw new Error('Архив повреждён (sha256 не совпал) — попробуйте ещё раз');
             }
 

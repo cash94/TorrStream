@@ -1,108 +1,116 @@
-# Сборка и выпуск сервера под все системы.
+# Сборка сервера (rust/app) под все системы.
 #
-#   git tag -a v1.0.60 -m "- что нового, пункт" && git push origin v1.0.60
+#   git tag -a v2.0.1 -m "- что нового, пункт" && git push origin v2.0.1
 #
-# Тег v* — выпуск: шесть сборок (Windows x64, Linux x64/arm64/armv7, macOS
-# x64/arm64), каждая запускается и проверяется, затем архивы и
-# TorrStream-version.json уходят в релиз #vidaa репозитория cash94.github.io —
-# оттуда сервер обновляется из админки (services/updater.js). Версия тега
-# должна совпадать с const version в server.js. Пункты «что нового» — строки
-# «- …» из текста тега.
-#
-# Тег ci-* — то же самое, но в пре-релиз ci-test того же репозитория: проверить
-# сборку целиком, не трогая пользователей (updater читает только #vidaa).
+# Тег v* — выпуск: восемь сборок с libav внутри, запускаемые на этой машине
+# проверяются запуском, затем всё уходит в релиз этого репозитория. Версия тега
+# должна совпадать с VERSION в rust/app/src/config.rs, «что нового» — текст тега.
 # Запуск вручную (Run workflow) — только сборка, без выкладки.
 #
-# Выкладка в чужой репозиторий — токеном из секрета RELEASE_TOKEN
-# (fine-grained, cash94/cash94.github.io, Contents: Read and write).
+# Релиз #vidaa в cash94.github.io, откуда обновляются установленные серверы,
+# отсюда не меняется.
 name: Build executables
 
 on:
   push:
-    tags: ['v*', 'ci-*']
+    tags: ['v*']
   workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  FFMPEG: ffmpeg-7.1.3
+  FFMPEG_SHA256: f0bf043299db9e3caacb435a712fc541fbb07df613c4b893e8b77e67baf3adbe
 
 jobs:
   build:
-    name: build ${{ matrix.name }}
+    name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
     strategy:
-      fail-fast: true
+      fail-fast: false
       matrix:
         include:
-          - name: windows-x64
-            os: windows-latest
-            target: node24-win-x64
-            output: TorrStream-windows-x64.exe
-            entry: server.js
-            run: native
-
-          - name: linux-x64
-            os: ubuntu-latest
-            target: node24-linux-x64
-            output: TorrStream-linux-amd64
-            entry: server.js
-            run: native
-
-          # Чужая архитектура: байткод V8 под неё на этой машине не сделать —
-          # без --fallback-to-source pkg молча выбрасывал такие файлы
-          # зависимостей (в 1.0.59 — 331 файл)
-          - name: linux-arm64
-            os: ubuntu-latest
-            target: node24-linux-arm64
-            output: TorrStream-linux-arm64
-            entry: server.js
-            flags: --public --fallback-to-source
-            run: docker
-            platform: linux/arm64
-
-          # Node 24 под armv7 у pkg нет — Node 22, а node:sqlite в нём только с
-          # флагом: его вшивает "options": ["experimental-sqlite"] из
-          # package.json, поэтому сборка через `pkg .`, а не `pkg server.js`
-          - name: linux-armv7
-            os: ubuntu-latest
-            target: node22-linuxstatic-armv7
-            output: TorrStream-linux-armv7
-            entry: .
-            flags: --public --fallback-to-source
-            run: docker
-            platform: linux/arm/v7
-
-          - name: macos-arm64
-            os: macos-latest
-            target: node24-macos-arm64
-            output: TorrStream-macos-arm64
-            entry: server.js
-            run: native
-
-          # macos-latest — Apple Silicon; x64 собирается и проверяется через Rosetta
-          - name: macos-x64
-            os: macos-latest
-            target: node24-macos-x64
-            output: TorrStream-macos-x64
-            entry: server.js
-            flags: --fallback-to-source
-            run: rosetta
-
+          - { name: windows-x64,   os: windows-latest, target: x86_64-pc-windows-msvc,       output: TorrStream-windows-x64.exe, run: native }
+          - { name: linux-x64,     os: ubuntu-latest,  target: x86_64-unknown-linux-musl,    output: TorrStream-linux-amd64,     run: native }
+          - { name: linux-arm64,   os: ubuntu-latest,  target: aarch64-unknown-linux-musl,   output: TorrStream-linux-arm64,     run: docker, platform: linux/arm64 }
+          - { name: linux-armv7,   os: ubuntu-latest,  target: armv7-unknown-linux-musleabihf, output: TorrStream-linux-armv7,   run: docker, platform: linux/arm/v7 }
+          - { name: macos-arm64,   os: macos-latest,   target: aarch64-apple-darwin,         output: TorrStream-macos-arm64,     run: native }
+          - { name: macos-x64,     os: macos-latest,   target: x86_64-apple-darwin,          output: TorrStream-macos-x64,       run: rosetta }
+          - { name: android-arm64, os: ubuntu-latest,  target: aarch64-linux-android,        output: TorrStream-android-arm64,   run: none }
+          - { name: android-armv7, os: ubuntu-latest,  target: armv7-linux-androideabi,      output: TorrStream-android-armv7,   run: none }
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@v4
 
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '24'
-          cache: 'npm'
+      - name: Rust
+        run: rustup toolchain install stable --profile minimal && rustup default stable && rustup target add ${{ matrix.target }}
 
-      - name: Зависимости
-        run: npm install
+      - name: zig
+        if: startsWith(matrix.name, 'linux-')
+        run: |
+          python3 -m venv "$RUNNER_TEMP/zig" && "$RUNNER_TEMP/zig/bin/pip" install -q ziglang==0.17.1 cargo-zigbuild
+          printf '#!/bin/sh\nexec "%s/zig/bin/python" -m ziglang "$@"\n' "$RUNNER_TEMP" > "$RUNNER_TEMP/zig/bin/zig"
+          chmod +x "$RUNNER_TEMP/zig/bin/zig"; echo "$RUNNER_TEMP/zig/bin" >> "$GITHUB_PATH"
+
+      - name: Готовые libav
+        id: libav
+        uses: actions/cache@v4
+        with:
+          path: ffmpeg
+          key: libav-${{ matrix.name }}-${{ env.FFMPEG }}-${{ hashFiles('rust/libav/build.sh') }}
+
+      - name: Исходники FFmpeg
+        if: steps.libav.outputs.cache-hit != 'true'
+        run: |
+          curl -fsSL --retry 3 -o ff.tar.xz "https://ffmpeg.org/releases/$FFMPEG.tar.xz"
+          echo "$FFMPEG_SHA256  ff.tar.xz" | (sha256sum -c - 2>/dev/null || shasum -a 256 -c -)
+          mkdir ffmpeg && tar -xJf ff.tar.xz -C ffmpeg --strip-components=1
+
+      - name: libav под Windows
+        if: matrix.name == 'windows-x64' && steps.libav.outputs.cache-hit != 'true'
+        shell: cmd
+        run: |
+          for /f "delims=" %%i in ('"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath') do call "%%i\VC\Auxiliary\Build\vcvars64.bat"
+          set MSYSTEM=MSYS
+          set MSYS2_PATH_TYPE=inherit
+          set CHERE_INVOKING=1
+          C:\msys64\usr\bin\bash.exe -lc "pacman -S --noconfirm --needed make diffutils && rm -f /usr/bin/link.exe && JOBS=4 bash rust/libav/build.sh windows-x64 ffmpeg"
+
+      - name: libav
+        if: matrix.name != 'windows-x64' && steps.libav.outputs.cache-hit != 'true'
+        run: NDK="$ANDROID_NDK_LATEST_HOME" HOST_CC=cc JOBS=4 bash rust/libav/build.sh ${{ matrix.name }} ffmpeg
+
+      - name: Android NDK
+        if: startsWith(matrix.name, 'android-')
+        run: |
+          B=$(echo "$ANDROID_NDK_LATEST_HOME"/toolchains/llvm/prebuilt/*/bin); T=${{ matrix.target }}
+          C=$B/${T/armv7-/armv7a-}24-clang; E=${T//-/_}
+          { echo "CC_$E=$C"; echo "AR_$E=$B/llvm-ar"
+            echo "CARGO_TARGET_$(echo $E | tr a-z A-Z)_LINKER=$C"
+            echo "BINDGEN_EXTRA_CLANG_ARGS_$E=--sysroot=$(dirname "$B")/sysroot --target=${T/armv7-/armv7a-}24"
+          } >> "$GITHUB_ENV"
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            rust/app/target
+          key: cargo-${{ matrix.name }}-${{ hashFiles('rust/app/Cargo.lock') }}
 
       - name: Сборка
-        shell: bash
-        run: npx --yes @yao-pkg/pkg@6.19.0 ${{ matrix.entry }} --targets ${{ matrix.target }} --output ${{ matrix.output }} ${{ matrix.flags }}
-
-      - name: Версия из server.js
-        id: ver
-        shell: bash
-        run: echo "version=$(node -e "console.log(require('fs').readFileSync('server.js','utf8').match(/const version = '([^']+)'/)[1])")" >> "$GITHUB_OUTPUT"
+        env:
+          MACOSX_DEPLOYMENT_TARGET: '11.0'
+        run: |
+          export LIBAV_DIR="$PWD/ffmpeg"; [ "$RUNNER_OS" != Windows ] || LIBAV_DIR=$(cygpath -m "$LIBAV_DIR")
+          cd rust/app
+          case ${{ matrix.name }} in linux-*) B=zigbuild ;; *) B=build ;; esac
+          cargo $B --release --locked --target ${{ matrix.target }}
+          cd ../..; F=rust/app/target/${{ matrix.target }}/release/torrstream
+          [ -f "$F" ] || F=$F.exe
+          cp "$F" ${{ matrix.output }}; ls -l ${{ matrix.output }}
 
       - name: Rosetta
         if: matrix.run == 'rosetta'
@@ -113,91 +121,54 @@ jobs:
         uses: docker/setup-qemu-action@v3
 
       - name: Проверка запуском
-        shell: bash
-        env:
-          VERSION: ${{ steps.ver.outputs.version }}
+        if: matrix.run != 'none'
         run: |
-          chmod +x tools/ci-smoke.sh
-          case "${{ matrix.run }}" in
-            native)  tools/ci-smoke.sh "$VERSION" ./${{ matrix.output }} ;;
-            rosetta) tools/ci-smoke.sh "$VERSION" arch -x86_64 ./${{ matrix.output }} ;;
-            docker)  tools/ci-smoke.sh "$VERSION" docker run --rm --init \
-                       --platform ${{ matrix.platform }} -v "$PWD:/w" -w /w \
-                       debian:bookworm-slim ./${{ matrix.output }} ;;
+          VERSION=$(sed -n 's/^pub const VERSION: &str = "\(.*\)";/\1/p' rust/app/src/config.rs)
+          case ${{ matrix.run }} in
+            native)  bash tools/ci-smoke.sh "$VERSION" ./${{ matrix.output }} ;;
+            rosetta) bash tools/ci-smoke.sh "$VERSION" arch -x86_64 ./${{ matrix.output }} ;;
+            docker)  bash tools/ci-smoke.sh "$VERSION" docker run --rm --init --platform ${{ matrix.platform }} \
+                       -v "$PWD:/w" -w /w debian:bookworm-slim ./${{ matrix.output }} ;;
           esac
+
+      - name: Проверки безопасности на сборке
+        if: matrix.name == 'linux-x64'
+        run: TORRSTREAM_BIN="$PWD/${{ matrix.output }}" node --test test/security.test.js test/online.test.js
 
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.output }}
           path: ${{ matrix.output }}
-          compression-level: 0
-          # Артефакты приватного репо съедают квоту хранилища Actions (500 МБ)
-          retention-days: 2
+          compression-level: 6
+          retention-days: 5
 
   publish:
     needs: build
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     env:
-      GH_TOKEN: ${{ secrets.RELEASE_TOKEN }}
-      PAGES_REPO: cash94/cash94.github.io
+      GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v4
-
-      - name: Версия и куда выкладывать
-        id: rel
-        run: |
-          TAG="${GITHUB_REF_NAME}"
-          VERSION=$(node -e "console.log(require('fs').readFileSync('server.js','utf8').match(/const version = '([^']+)'/)[1])")
-          git fetch --force origin "+refs/tags/${TAG}:refs/tags/${TAG}"
-          git tag -l --format='%(contents)' "$TAG" > notes.txt
-          if [[ "$TAG" == v* ]]; then
-            [ "TorrStream.${TAG#v}" = "$VERSION" ] || { echo "::error::Тег $TAG, а в server.js $VERSION"; exit 1; }
-            echo "release=#vidaa" >> "$GITHUB_OUTPUT"
-          else
-            echo "release=ci-test" >> "$GITHUB_OUTPUT"
-          fi
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-          echo "Версия $VERSION → релиз $( [[ "$TAG" == v* ]] && echo '#vidaa' || echo ci-test )"
-          cat notes.txt
 
       - uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
 
-      - name: pssuspend.exe из прошлого выпуска
-        run: |
-          gh release download '#vidaa' -R "$PAGES_REPO" -p TorrStream-windows.zip -D prev
-          unzip -o prev/TorrStream-windows.zip pssuspend.exe -d dist
-          ls -la dist
-
-      - name: Архивы и манифест
-        run: |
-          python3 tools/release-manifest.py --dist dist --out release \
-            --version "${{ steps.rel.outputs.version }}" --notes-file notes.txt \
-            --date "$(TZ=Europe/Moscow date +%F)"
-
       - name: Выкладка
-        env:
-          RELEASE: ${{ steps.rel.outputs.release }}
         run: |
-          if ! gh release view "$RELEASE" -R "$PAGES_REPO" > /dev/null 2>&1; then
-            [ "$RELEASE" = "ci-test" ] || { echo "::error::Нет релиза $RELEASE"; exit 1; }
-            gh release create ci-test -R "$PAGES_REPO" --prerelease \
-              --title "TorrStream: проверка сборки (не для установки)" \
-              --notes "Сюда CI выкладывает пробные сборки по тегам ci-* в cash94/TorrStream. Обновление сервера отсюда не берётся."
-          fi
-          # Сначала архивы, манифест последним: updater не должен увидеть новую
-          # версию раньше, чем её архивы
-          gh release upload "$RELEASE" -R "$PAGES_REPO" --clobber release/*.zip
-          gh release upload "$RELEASE" -R "$PAGES_REPO" --clobber release/TorrStream-version.json
-
-      - name: Проверка выложенного
-        env:
-          RELEASE: ${{ steps.rel.outputs.release }}
-        run: |
-          mkdir check
-          gh release download "$RELEASE" -R "$PAGES_REPO" -p TorrStream-version.json -D check
-          cmp check/TorrStream-version.json release/TorrStream-version.json
-          echo "OK: в $RELEASE лежит ${{ steps.rel.outputs.version }}"
+          TAG=$GITHUB_REF_NAME
+          VERSION=$(sed -n 's/^pub const VERSION: &str = "\(.*\)";/\1/p' rust/app/src/config.rs)
+          [ "TorrStream.${TAG#v}" = "$VERSION" ] || { echo "::error::Тег $TAG, а в config.rs $VERSION"; exit 1; }
+          git fetch --force origin "+refs/tags/$TAG:refs/tags/$TAG"
+          git tag -l --format='%(contents)' "$TAG" > notes.md
+          printf '\nВнутри FFmpeg 7.1.3 (LGPL 2.1+): исходники — в этом релизе, сборка — rust/libav/build.sh.\n' >> notes.md
+          # LGPL: исходники лежат рядом со сборкой
+          curl -fsSL --retry 3 -o "dist/$FFMPEG.tar.xz" "https://ffmpeg.org/releases/$FFMPEG.tar.xz"
+          echo "$FFMPEG_SHA256  dist/$FFMPEG.tar.xz" | sha256sum -c -
+          chmod +x dist/TorrStream-*
+          (cd dist && sha256sum * > SHA256SUMS); cat dist/SHA256SUMS
+          gh release create "$TAG" --title "TorrStream ${TAG#v}" --notes-file notes.md dist/*

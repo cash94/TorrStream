@@ -1,0 +1,1 @@
+{"success":false,"error":"Validation error","details":[{"field":"with_genres","message":"Invalid string: must match pattern /^[\\w.,|:-]{1,120}$/"}]}

@@ -1,0 +1,19 @@
+[request]
+method = "POST"
+path = "/api/account/register"
+body = '{"login":"MAMA","password":"stend-test-1"}'
+
+[request.headers]
+content-type = "application/json"
+
+[response]
+status = 409
+optional_headers = []
+
+[response.headers]
+access-control-allow-credentials = "true"
+access-control-expose-headers = "Content-Length, Content-Range, X-Content-Duration"
+content-type = "application/json; charset=utf-8"
+etag = "[..]"
+vary = "Origin, Accept-Encoding"
+x-content-type-options = "nosniff"

@@ -1,0 +1,15 @@
+[request]
+method = "DELETE"
+path = "/api/probe/text"
+
+[response]
+status = 404
+optional_headers = []
+
+[response.headers]
+access-control-allow-credentials = "true"
+access-control-expose-headers = "Content-Length, Content-Range, X-Content-Duration"
+content-security-policy = "default-src 'none'"
+content-type = "text/html; charset=utf-8"
+vary = "Origin, Accept-Encoding"
+x-content-type-options = "nosniff"

@@ -712,24 +712,21 @@ function createTmdbRoutes(ctx) {
     }
     ctx.tmdbCollection = loadCollection;
 
-    // GET /api/tmdb/discover?type=tv&with_networks=213&sort_by=popularity.desc&page=1
-    // Подборки TMDB discover для расширений (TS.tmdb.discover в extensions.js,
-    // ряд «Студии»). Путь — discover/<type>, фильтры — только из белого списка
-    // tmdbDiscoverSchema. Ответ — та же проекция, что у /tmdb/collection, без
-    // логотипов (сетке они не нужны), и totalPages для догрузки.
-    router.get('/tmdb/discover', validate(tmdbDiscoverSchema, 'query'), asyncHandler(async (req, res) => {
-        const q = req.validated;
-        const type = q.type;
-        const pageNum = q.page ? Math.max(1, Math.min(500, parseInt(q.page, 10) || 1)) : 1;
+    /**
+     * Подборка TMDB discover: { items, totalPages, cached }. Кэш — сутки; его
+     * же наполняет ежедневная сборка «Студий» (services/studios.js), так что и
+     * прежнее расширение получает ответы сразу. Ошибка — исключение, если нет
+     * даже просроченного кэша.
+     */
+    async function loadDiscover(type, params, pageNum) {
         const filters = [];
-        Object.keys(q).sort().forEach((k) => {
-            if (k === 'type' || k === 'page' || q[k] === undefined) return;
-            filters.push(k + '=' + encodeURIComponent(q[k]));
+        Object.keys(params).sort().forEach((k) => {
+            if (params[k] !== undefined) filters.push(k + '=' + encodeURIComponent(params[k]));
         });
         const cacheKey = type + '?' + filters.join('&') + '#' + pageNum;
         const cached = discoverCache.get(cacheKey);
         if (cached && Date.now() - cached.ts < DISCOVER_CACHE_TTL_MS) {
-            return res.json({ success: true, cached: true, items: cached.items, totalPages: cached.totalPages });
+            return { cached: true, items: cached.items, totalPages: cached.totalPages };
         }
 
         let url = `discover/${type}?language=ru-RU&page=${pageNum}`;
@@ -756,11 +753,27 @@ function createTmdbRoutes(ctx) {
             }
             const totalPages = Math.min(500, parseInt(data && data.total_pages, 10) || 1);
             discoverCache.set(cacheKey, { ts: Date.now(), items, totalPages });
-            res.json({ success: true, cached: false, items, totalPages });
+            return { cached: false, items, totalPages };
         } catch (error) {
             console.error(`❌ Ошибка TMDB прокси (discover ${type}):`, error.message);
             // Просроченный кэш лучше пустой сетки
-            if (cached) return res.json({ success: true, cached: true, stale: true, items: cached.items, totalPages: cached.totalPages });
+            if (cached) return { cached: true, stale: true, items: cached.items, totalPages: cached.totalPages };
+            throw error;
+        }
+    }
+    ctx.tmdbDiscover = loadDiscover;
+
+    // GET /api/tmdb/discover?type=tv&with_networks=213&sort_by=popularity.desc&page=1
+    // Подборки TMDB discover для расширений (TS.tmdb.discover в extensions.js).
+    // Путь — discover/<type>, фильтры — только из белого списка
+    // tmdbDiscoverSchema. Ответ — та же проекция, что у /tmdb/collection, без
+    // логотипов (сетке они не нужны), и totalPages для догрузки.
+    router.get('/tmdb/discover', validate(tmdbDiscoverSchema, 'query'), asyncHandler(async (req, res) => {
+        const { type, page, ...params } = req.validated;
+        const pageNum = page ? Math.max(1, Math.min(500, parseInt(page, 10) || 1)) : 1;
+        try {
+            res.json(Object.assign({ success: true }, await loadDiscover(type, params, pageNum)));
+        } catch (error) {
             res.status(502).json({ success: false, error: 'Ошибка при запросе к TMDB', details: error.message });
         }
     }));

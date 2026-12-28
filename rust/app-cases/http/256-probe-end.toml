@@ -1,0 +1,17 @@
+[request]
+method = "GET"
+path = "/api/probe/end"
+
+[request.headers]
+x-test = "2"
+
+[response]
+status = 202
+optional_headers = []
+
+[response.headers]
+access-control-allow-credentials = "true"
+access-control-expose-headers = "Content-Length, Content-Range, X-Content-Duration"
+content-type = "text/plain"
+vary = "Origin, Accept-Encoding"
+x-content-type-options = "nosniff"

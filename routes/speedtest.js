@@ -1,8 +1,6 @@
 const { Router } = require('express');
 const asyncHandler = require('../lib/async-handler.js');
 
-const { isAllowedInputUrl } = require('../lib/ffprobe.js');
-
 // Один заранее заполненный чанк на все загрузки. Прежде буфер 256 КБ
 // заполнялся побайтно в JS на каждый чанк: 800 чанков × 256 000 итераций на
 // тест — около 200 млн операций в основном потоке.
@@ -12,6 +10,9 @@ for (let i = 0; i < CHUNK_SIZE; i++) TEST_CHUNK[i] = i & 0xFF;
 
 function createSpeedtestRoutes(ctx) {
     const router = Router();
+    const guard = ctx.services.guard;
+    // 200 МБ на загрузку: чаще замер и не нужен
+    const speedLimit = guard.rateLimit('speedtest', 20, 10 * 60 * 1000);
 
     // Отключаем compression для speedtest
     router.use((req, res, next) => {
@@ -21,8 +22,8 @@ function createSpeedtestRoutes(ctx) {
     });
 
     // GET /api/speedtest/download/:id — генерация тестового файла
-    router.get('/download/:id', (req, res) => {
-        const testId = req.params.id;
+    router.get('/download/:id', speedLimit, (req, res) => {
+        const testId = String(req.params.id).replace(/[^\w.-]/g, '').slice(0, 64);
         const TEST_SIZE = 200 * 1024 * 1024; // 200 MB
         console.log(`📊 SpeedTest: запрос тестового файла ${testId}, размер ${TEST_SIZE} байт`);
 
@@ -63,7 +64,7 @@ function createSpeedtestRoutes(ctx) {
     });
 
     // GET /api/speedtest/measure-torrserver — серверный замер скорости
-    router.get('/measure-torrserver', asyncHandler(async (req, res) => {
+    router.get('/measure-torrserver', speedLimit, asyncHandler(async (req, res) => {
         const torrServerUrl = req.query.url;
         const TIMEOUT_MS = 20000;
         const TEST_FILE_SIZE = 200 * 1024 * 1024;
@@ -72,10 +73,7 @@ function createSpeedtestRoutes(ctx) {
             return res.status(400).json({ error: 'URL не указан' });
         }
 
-        if (!isAllowedInputUrl(torrServerUrl)) {
-            return res.status(400).json({ error: 'Некорректный URL' });
-        }
-        const cleanUrl = torrServerUrl.replace(/\/$/, '');
+        const cleanUrl = (await guard.checkUpstream(req, torrServerUrl)).replace(/\/$/, '');
         const testUrl = `${cleanUrl}/download/200`;
         console.log(`📊 SpeedTest: серверный замер ${testUrl}`);
 
@@ -93,11 +91,13 @@ function createSpeedtestRoutes(ctx) {
 
         const authHeader = req.headers.authorization;
         const headers = {};
-        if (authHeader) headers['Authorization'] = authHeader;
+        // Только логин TorrServer (Basic). Bearer — вход в сам TorrStream, и
+        // чужому адресу его не отдаём
+        if (/^Basic /i.test(authHeader || '')) headers['Authorization'] = authHeader;
 
         let response;
         try {
-            response = await fetch(testUrl, { method: 'GET', headers, signal: controller.signal });
+            response = await fetch(testUrl, { method: 'GET', headers, redirect: 'error', signal: controller.signal });
         } catch (e) {
             clearTimeout(timeoutId);
             return res.status(502).json({ error: timedOut ? 'Таймаут подключения к TorrServer' : e.message });

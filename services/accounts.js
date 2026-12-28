@@ -24,6 +24,7 @@
  */
 
 const crypto = require('crypto');
+const { createAttemptLimiter } = require('../lib/limiter.js');
 
 const LOGIN_RE = /^[A-Za-z0-9]{3,32}$/;
 const PASSWORD_MIN = 6;
@@ -42,6 +43,9 @@ const SCRYPT = { N: 16384, r: 8, p: 1, keyLen: 64 };
 // Попытки входа/восстановления — с одного IP за окно; регистрации — отдельно.
 const ATTEMPT_WINDOW_MS = 10 * 60 * 1000;
 const ATTEMPT_LIMIT = 10;
+// Неудачных входов в одну учётку со всех адресов — против перебора с многих IP
+const LOGIN_FAIL_WINDOW_MS = 60 * 60 * 1000;
+const LOGIN_FAIL_LIMIT = 100;
 const REGISTER_WINDOW_MS = 60 * 60 * 1000;
 const REGISTER_LIMIT = 5;
 
@@ -93,31 +97,6 @@ function normalizeRecoveryCode(code) {
     return String(code || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
 }
 
-function createAttemptLimiter(windowMs, limit) {
-    const hits = new Map();
-    return {
-        /** true — можно; false — исчерпан лимит. Каждая проверка считается попыткой. */
-        take(key) {
-            const now = Date.now();
-            let h = hits.get(key);
-            if (!h || now > h.resetAt) {
-                h = { count: 0, resetAt: now + windowMs };
-                hits.set(key, h);
-            }
-            h.count++;
-            return h.count <= limit;
-        },
-        retryAfterSec(key) {
-            const h = hits.get(key);
-            return h ? Math.max(1, Math.ceil((h.resetAt - Date.now()) / 1000)) : 0;
-        },
-        purge() {
-            const now = Date.now();
-            for (const [k, h] of hits) if (now > h.resetAt) hits.delete(k);
-        }
-    };
-}
-
 class AccountError extends Error {
     constructor(code, message, status) {
         super(message);
@@ -130,7 +109,7 @@ function createAccountsService(ctx) {
     const { repos } = ctx;
     const attempts = createAttemptLimiter(ATTEMPT_WINDOW_MS, ATTEMPT_LIMIT);
     const registrations = createAttemptLimiter(REGISTER_WINDOW_MS, REGISTER_LIMIT);
-    const purgeInterval = setInterval(() => { attempts.purge(); registrations.purge(); }, ATTEMPT_WINDOW_MS);
+    const loginFails = createAttemptLimiter(LOGIN_FAIL_WINDOW_MS, LOGIN_FAIL_LIMIT);
 
     function checkLimit(limiter, ip) {
         if (!limiter.take(ip)) {
@@ -242,6 +221,8 @@ function createAccountsService(ctx) {
 
     async function login({ login, password, clientId, ip, userAgent }) {
         checkLimit(attempts, ip);
+        const loginKey = String(login || '').toLowerCase().slice(0, 64);
+        checkLimit(loginFails, loginKey);
         const user = LOGIN_RE.test(String(login || '')) ? repos.users.byLogin(login.toLowerCase()) : null;
         // Одинаковый ответ на «нет логина» и «не тот пароль» — по ответу не
         // перебрать, какие логины существуют. Хеш считаем и для несуществующего
@@ -250,6 +231,8 @@ function createAccountsService(ctx) {
             ? await verifyPassword(String(password || ''), user.password_hash)
             : (await hashPassword(String(password || '')), false);
         if (!ok) throw new AccountError('bad_credentials', 'Неверный логин или пароль', 401);
+        attempts.refund(ip);
+        loginFails.refund(loginKey);
 
         bringDeviceData(clientId, user.data_id);
         const token = openSession(user, userAgent);
@@ -281,7 +264,12 @@ function createAccountsService(ctx) {
      * (services/access.js): иначе на открытом сервере его мог бы занять
      * первый, кто откроет /potate.
      */
-    async function adminSetup({ login, password, ip, userAgent }) {
+    async function adminSetup({ login, password, ip, userAgent, codeOk }) {
+        if (!codeOk) {
+            // Попытка с неверным кодом — в тот же счётчик, что и вход
+            checkLimit(attempts, ip);
+            throw new AccountError('bad_setup_code', 'Неверный код из журнала сервера', 403);
+        }
         if (hasAdmin()) throw new AccountError('admin_exists', 'Администратор уже создан — войдите', 409);
         validateLogin(login);
         validatePassword(password);
@@ -389,7 +377,7 @@ function createAccountsService(ctx) {
         adminCreateUser,
         adminUpdateUser,
         adminDeleteUser,
-        stop() { clearInterval(purgeInterval); }
+        stop() { }
     };
 }
 

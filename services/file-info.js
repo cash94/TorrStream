@@ -67,10 +67,12 @@ function createFileInfoService(ctx) {
      * Сведения о файле раздачи: кэш → проба через TorrServer клиента.
      * Общий путь для /api/file/info и /api/playback/prepare.
      *
+     * @param {function} checkUrl можно ли серверу ходить по этому адресу
+     *   (services/guard.js); бросает, если нет
      * @throws {Error} err.status = 400, если у клиента не настроен TorrServer;
      *   иначе — ошибка пробы (ffprobe не разобрал файл)
      */
-    async function getInfo(hash, fileId, clientId) {
+    async function getInfo(hash, fileId, clientId, checkUrl) {
         const cached = getFromCache(hash, fileId);
         if (cached) return cached;
 
@@ -82,7 +84,7 @@ function createFileInfoService(ctx) {
             throw err;
         }
 
-        const fileUrl = `${torrServerUrl}/play/${hash}/${fileId}`;
+        const fileUrl = await checkUrl(`${torrServerUrl}/play/${encodeURIComponent(hash)}/${encodeURIComponent(fileId)}`);
         console.log(`🔍 Запрос информации о файле: ${fileUrl}`);
         const data = await getFileInfoViaWorker(fileUrl);
         saveToCache(hash, fileId, data);

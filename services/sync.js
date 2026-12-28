@@ -9,8 +9,12 @@
  * переживает перезапуск.
  */
 
+const { createAttemptLimiter } = require('../lib/limiter.js');
+
 const CODE_TTL = 5 * 60 * 1000;
 const PURGE_INTERVAL = 5 * 60 * 1000;
+// Неверных кодов со всех адресов за время жизни кода — против перебора с многих IP
+const MISS_LIMIT = 100;
 
 function createSyncService(ctx) {
     const { repos } = ctx;
@@ -31,7 +35,7 @@ function createSyncService(ctx) {
             if (!repos.syncCodes.create(code, clientId, CODE_TTL)) {
                 return { error: 'exists' };
             }
-            console.log(`🔑 Создан код синхронизации: ${code} для клиента ${clientId}`);
+            console.log('🔑 Создан код синхронизации');
             return { success: true };
         } catch (error) {
             console.error('Ошибка создания кода синхронизации:', error);
@@ -39,19 +43,22 @@ function createSyncService(ctx) {
         }
     }
 
+    const misses = createAttemptLimiter(CODE_TTL, MISS_LIMIT);
+
     function verifyCode(code) {
         try {
+            if (!misses.take('all')) return { error: 'locked' };
             const syncData = repos.syncCodes.get(code);
             if (!syncData) return { error: 'not_found' };
+            misses.refund('all');
 
             if (syncData.expires_at && Date.now() > syncData.expires_at) {
                 repos.syncCodes.delete(code);
                 return { error: 'expired' };
             }
 
-            console.log(`✅ Код синхронизации ${code} проверен, clientId: ${syncData.client_id}`);
+            console.log('✅ Код синхронизации подтверждён');
             repos.syncCodes.delete(code);
-            console.log(`🗑️ Код синхронизации ${code} удален после использования`);
             return { success: true, clientId: syncData.client_id };
         } catch (error) {
             console.error('Ошибка проверки кода синхронизации:', error);

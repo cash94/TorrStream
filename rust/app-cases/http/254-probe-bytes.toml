@@ -1,0 +1,19 @@
+[request]
+method = "GET"
+path = "/api/probe/bytes"
+
+[request.headers]
+x-test = "2"
+
+[response]
+status = 200
+binary = true
+optional_headers = []
+
+[response.headers]
+access-control-allow-credentials = "true"
+access-control-expose-headers = "Content-Length, Content-Range, X-Content-Duration"
+content-type = "video/mp4"
+etag = "[..]"
+vary = "Origin"
+x-content-type-options = "nosniff"

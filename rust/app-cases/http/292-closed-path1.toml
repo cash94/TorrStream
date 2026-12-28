@@ -1,0 +1,18 @@
+[request]
+method = "GET"
+path = "/api/history/?clientId=dev1"
+
+[request.headers]
+x-forwarded-for = "8.8.8.8"
+
+[response]
+status = 401
+optional_headers = []
+
+[response.headers]
+access-control-allow-credentials = "true"
+access-control-expose-headers = "Content-Length, Content-Range, X-Content-Duration"
+content-type = "application/json; charset=utf-8"
+etag = "[..]"
+vary = "Origin"
+x-content-type-options = "nosniff"

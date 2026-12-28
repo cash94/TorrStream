@@ -1,0 +1,1 @@
+{"success":false,"error":"Validation error","details":[{"field":"preset","message":"Invalid option: expected one of \"trending_week\"|\"pop_streaming\"|\"pop_ontv\"|\"pop_rent\"|\"pop_theatres\"|\"top_movies\"|\"top_tv\"|\"popular_movies\"|\"popular_tv\""}]}

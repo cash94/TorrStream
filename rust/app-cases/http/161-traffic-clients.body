@@ -1,0 +1,1 @@
+{"success":true,"month":"2026-11","totalBytes":4000001536,"totalFormatted":"3.73 GB","clients":[{"clientId":"dev1","bytes":4000000000,"formatted":"3.73 GB","ip":"10.0.0.7","userAgent":"Старый <img src=x> телевизор с очень длинным назва","lastSeen":[..]},{"clientId":"acc_mama","bytes":1536,"formatted":"1.5 KB","ip":"192.168.1.5","userAgent":"TV","lastSeen":[..]}]}

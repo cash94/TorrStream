@@ -1,0 +1,1 @@
+{"success":false,"error":"Validation error","details":[{"field":"url","message":"Invalid string: must match pattern /^https?:\\/\\/[^\\s<>\"'`\\\\]+$/i"}]}

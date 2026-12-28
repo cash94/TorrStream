@@ -1,0 +1,19 @@
+[request]
+method = "POST"
+path = "/api/client/config"
+body = '{"clientId":"dev1","url":"http://192.168.1.9:8090","authEnabled":true,"login":"u","password":"p"}'
+
+[request.headers]
+content-type = "application/json"
+
+[response]
+status = 200
+optional_headers = []
+
+[response.headers]
+access-control-allow-credentials = "true"
+access-control-expose-headers = "Content-Length, Content-Range, X-Content-Duration"
+content-type = "application/json; charset=utf-8"
+etag = "[..]"
+vary = "Origin, Accept-Encoding"
+x-content-type-options = "nosniff"

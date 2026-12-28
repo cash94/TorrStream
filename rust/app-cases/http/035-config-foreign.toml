@@ -1,0 +1,15 @@
+[request]
+method = "GET"
+path = "/api/client/config?clientId=acc_mama"
+
+[response]
+status = 403
+optional_headers = []
+
+[response.headers]
+access-control-allow-credentials = "true"
+access-control-expose-headers = "Content-Length, Content-Range, X-Content-Duration"
+content-type = "application/json; charset=utf-8"
+etag = "[..]"
+vary = "Origin"
+x-content-type-options = "nosniff"

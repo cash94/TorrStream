@@ -1,14 +1,25 @@
 const { Router } = require('express');
+const crypto = require('crypto');
 const { clientConfigSchema, clientIdSchema, validate } = require('../lib/validation');
+const { isInternalTarget, clientAddress } = require('../lib/net-address.js');
 
 function createClientsRoutes(ctx) {
     const router = Router();
     const clients = ctx.services.clients;
     const requireAdmin = ctx.middleware.requireAdmin;
+    const guard = ctx.services.guard;
+
+    // Без угловых скобок и кавычек: IP и браузер клиент присылает сам, а
+    // показывает их админка — в том числе старая, с зеркала
+    const plain = (v) => (v == null ? v : String(v).replace(/[<>"'`&]/g, ''));
 
     // GET /api/client/config
     router.get('/client/config', validate(clientIdSchema, 'query'), (req, res) => {
-        const clientId = req.validated.clientId || req.clientId;
+        // Устройству без id из интернета — новый случайный: за одним внешним
+        // адресом могут быть разные люди с одинаковыми телевизорами. Дома —
+        // прежний, вычисленный: переживает очистку памяти телевизора
+        const clientId = req.validated.clientId ||
+            (isInternalTarget(clientAddress(req).ip) ? req.clientId : 'd' + crypto.randomBytes(16).toString('hex'));
         const client = clients.getClientFromCache(clientId);
         const clientConfig = client?.torrentServer || {};
         const config = {
@@ -35,8 +46,12 @@ function createClientsRoutes(ctx) {
             url: url || '',
             authEnabled: authEnabled || false,
             login: login || '',
-            ...(password ? { password } : {})
+            ...(password ? { password } : {}),
+            // Сохранён снаружи: сам по себе не открывает серверу домашнюю сеть
+            // (services/guard.js, checkUpstream)
+            ...(guard.isPrivileged(req) ? {} : { external: true })
         };
+        guard.forgetTorrServers();
         client.lastSeen = Date.now();
         clients.saveClientToCache(clientId, client);
         res.json({ success: true, clientId, message: 'Конфигурация сохранена' });
@@ -57,8 +72,9 @@ function createClientsRoutes(ctx) {
             id,
             firstSeen: data.firstSeen,
             lastSeen: data.lastSeen,
-            userAgent: data.userAgent?.substring(0, 50),
-            ip: data.ip,
+            // Название браузера стоит в конце строки, по нему админка собирает группы
+            userAgent: plain(data.userAgent?.substring(0, 200)),
+            ip: plain(data.ip),
             hasConfig: !!data.torrentServer,
             userId: userByDataId.get(id) || null
         }));
@@ -69,7 +85,7 @@ function createClientsRoutes(ctx) {
             role: u.role,
             lastLogin: u.lastLogin,
             devices: sessions.filter((s) => s.userId === u.userId)
-                .map((s) => ({ userAgent: s.userAgent, createdAt: s.createdAt, lastSeen: s.lastSeen }))
+                .map((s) => ({ userAgent: plain(s.userAgent), createdAt: s.createdAt, lastSeen: s.lastSeen }))
         }));
         res.json({ total: clientsList.length, clients: clientsList, accounts });
     });

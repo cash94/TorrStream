@@ -2,7 +2,6 @@
 const fs = require('fs');
 const path = require('path');
 const https = require('https');
-const http = require('http');
 const crypto = require('crypto');
 const vm = require('vm');
 
@@ -16,6 +15,11 @@ const MODULE_DB_KEY_MAX = 200;              // символов в ключе
 const MODULE_DB_VALUE_MAX = 64 * 1024;      // байт JSON на одно значение
 const MODULE_DB_MAX_ROWS = 100000;          // записей на модуль
 const MODULE_DB_LIST_MAX = 1000;            // записей за один list()
+
+// Имя модуля становится папкой на диске
+const MODULE_NAME_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/i;
+const MODULE_MAX_BYTES = 5 * 1024 * 1024;
+const MAX_REDIRECTS = 5;
 
 class ModuleLoader {
     constructor(options = {}) {
@@ -54,13 +58,25 @@ class ModuleLoader {
 
     // ==================== ЗАГРУЗКА С GITHUB ====================
 
-    _httpGet(url) {
+    /** Папка модуля; имя с «..» или слешем — ошибка */
+    _moduleDir(name) {
+        if (!MODULE_NAME_RE.test(String(name))) throw new Error('Недопустимое имя модуля');
+        return path.join(this.modulesDir, name);
+    }
+
+    // Код модуля исполняется на сервере, поэтому только https: по http его
+    // подменил бы любой по дороге
+    _httpGet(url, redirects = 0) {
         return new Promise((resolve, reject) => {
-            const proto = url.startsWith('https') ? https : http;
-            const req = proto.get(url, { timeout: 15000 }, (res) => {
+            if (!/^https:\/\//i.test(String(url))) return reject(new Error('Нужен адрес https://'));
+            if (redirects > MAX_REDIRECTS) return reject(new Error('Слишком много перенаправлений'));
+            const req = https.get(url, { timeout: 15000 }, (res) => {
                 // Редиректы
                 if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
-                    return this._httpGet(res.headers.location).then(resolve, reject);
+                    res.resume();
+                    let next;
+                    try { next = new URL(res.headers.location, url).href; } catch (e) { return reject(e); }
+                    return this._httpGet(next, redirects + 1).then(resolve, reject);
                 }
                 if (res.statusCode !== 200) {
                     res.resume();
@@ -73,7 +89,12 @@ class ModuleLoader {
                 // на куски. У модулей с русскими комментариями это случается
                 // почти всегда — они больше размера куска.
                 const chunks = [];
-                res.on('data', (c) => chunks.push(c));
+                let size = 0;
+                res.on('data', (c) => {
+                    size += c.length;
+                    if (size > MODULE_MAX_BYTES) return req.destroy(new Error('Файл слишком большой'));
+                    chunks.push(c);
+                });
                 res.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
             });
             req.on('error', reject);
@@ -93,6 +114,7 @@ class ModuleLoader {
      * Скачать и установить модуль
      */
     async installModule(name, sourceUrl, expectedSha256, expectedCodeSha256) {
+        const modDir = this._moduleDir(name);
         console.log(`📦 Установка модуля: ${name}`);
 
         const code = await this._httpGet(sourceUrl);
@@ -120,7 +142,6 @@ class ModuleLoader {
             console.log(`   ✅ SHA-256 кода проверен`);
         }
 
-        const modDir = path.join(this.modulesDir, name);
         if (!fs.existsSync(modDir)) fs.mkdirSync(modDir, { recursive: true });
 
         // Атомарная запись
@@ -208,7 +229,7 @@ class ModuleLoader {
      * Загрузить и выполнить модуль
      */
     loadModule(name) {
-        const modDir = path.join(this.modulesDir, name);
+        const modDir = this._moduleDir(name);
         const modPath = path.join(modDir, 'module.js');
 
         if (!fs.existsSync(modPath)) {
@@ -511,8 +532,8 @@ class ModuleLoader {
     }
 
     async removeModule(name) {
+        const modDir = this._moduleDir(name);
         this.unloadModule(name);
-        const modDir = path.join(this.modulesDir, name);
         if (fs.existsSync(modDir)) {
             fs.rmSync(modDir, { recursive: true, force: true });
         }
@@ -655,10 +676,10 @@ class ModuleLoader {
 
         // Установить модуль
         this.app.post('/api/modules/install', adminAuth, async (req, res) => {
-            const { name, url, sha256 } = req.body;
+            const { name, url, sha256, codeSha256 } = req.body || {};
             if (!name || !url) return res.status(400).json({ error: 'name и url обязательны' });
             try {
-                const meta = await this.installModule(name, url, sha256);
+                const meta = await this.installModule(name, url, sha256, codeSha256);
                 this.loadModule(name);
                 res.json({ success: true, meta });
             } catch (e) {

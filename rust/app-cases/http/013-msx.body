@@ -1,0 +1,1 @@
+{"name":"TorrStream ","type":"list ","headline":"TorrStream ","version":"1.0.0 ","parameter":"content:http://[::1]:[..]/msx/start.json","action":"[settings:validate_links:0|home] ","template":{"type":"separate ","layout":"0,0,2,3 ","color":"msx-glass "},"items":[{"image":"http://[::1]:[..]/msx/icon.png","label":"Запустить TorrStream ","action":"link:http://[::1]:[..]"}]}

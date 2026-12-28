@@ -1,5 +1,6 @@
 const crypto = require('crypto');
 const { Router } = require('express');
+const { clientAddress } = require('../lib/net-address.js');
 
 /**
  * Подпись поискового запроса к jac.red.
@@ -61,7 +62,7 @@ function createSearchSignRoutes() {
         const q = typeof req.query.q === 'string' ? req.query.q : '';
         if (!q || q.length > SIGN_MAX_QUERY) return res.status(400).json({ success: false });
 
-        const ip = req.ip || '';
+        const ip = clientAddress(req).ip || '';
         const now = Date.now();
         let h = hits.get(ip);
         if (!h || now - h.start > RATE_WINDOW_MS) { h = { start: now, count: 0 }; hits.set(ip, h); }

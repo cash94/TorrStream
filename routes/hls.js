@@ -4,10 +4,14 @@ const crypto = require('crypto');
 const { hlsStreamSchema, hlsSeekSchema, hlsCleanupSchema, streamPauseResumeSchema, validate } = require('../lib/validation');
 const asyncHandler = require('../lib/async-handler.js');
 const windowsPause = require('../windows-pause.js');
-const { isAllowedInputUrl } = require('../lib/ffprobe.js');
 
 // Клиент шлёт dv и строкой (query), и boolean (JSON-тело перемотки)
 const parseDv = (v) => v === true || v === 'true' || v === '1';
+
+/** Адрес приходит закодированным дважды; «%» в уже раскодированном — не ошибка */
+function decodeUrl(v) {
+    try { return decodeURIComponent(v); } catch (e) { return String(v); }
+}
 
 function createHlsRoutes(ctx) {
     const router = Router();
@@ -15,6 +19,9 @@ function createHlsRoutes(ctx) {
     const clients = ctx.services.clients;
     const binaries = ctx.services.binaries;
     const { activeStreams } = ctx;
+    const guard = ctx.services.guard;
+    // Каждый поток — свой ffmpeg и место под сегменты
+    const MAX_STREAMS = Math.max(1, parseInt(process.env.TORRSTREAM_MAX_STREAMS, 10) || 24);
     // Сегменты лежат в памяти или на диске — спрашиваем хранилище (lib/hls-store.js)
     const store = ctx.hlsStore;
 
@@ -101,8 +108,8 @@ function createHlsRoutes(ctx) {
         const dv = parseDv(req.query.dv);
         const clientId = req.clientId;
 
-        const decodedUrl = decodeURIComponent(videoUrl);
-        if (!isAllowedInputUrl(decodedUrl)) return res.status(400).json({ error: 'Некорректный URL' });
+        const decodedUrl = await guard.checkUpstream(req, decodeUrl(videoUrl));
+        if (activeStreams.size >= MAX_STREAMS) return res.status(503).json({ error: 'Сервер занят: слишком много потоков' });
 
         const ffmpegAvailable = await binaries.checkFfmpeg();
         if (!ffmpegAvailable) return res.status(500).json({ error: 'FFmpeg не установлен' });
@@ -203,7 +210,7 @@ function createHlsRoutes(ctx) {
         ]);
         res.json({
             id: stream.id, url: stream.url, uptime: Date.now() - stream.startTime,
-            clients: stream.clients.size, clientsList: Array.from(stream.clients),
+            clients: stream.clients.size,
             videoInfo: stream.videoInfo, duration: stream.duration,
             originalDuration: stream.originalDuration, seekOffset: stream.seekOffset,
             audioTrack: stream.audioTrack, filesCount: files.length,
@@ -353,8 +360,7 @@ function createHlsRoutes(ctx) {
     router.get('/video-info', asyncHandler(async (req, res) => {
         const videoUrl = req.query.url;
         if (!videoUrl) return res.status(400).json({ error: 'URL не указан' });
-        const decodedUrl = decodeURIComponent(videoUrl);
-        if (!isAllowedInputUrl(decodedUrl)) return res.status(400).json({ error: 'Некорректный URL' });
+        const decodedUrl = await guard.checkUpstream(req, decodeUrl(videoUrl));
         const [info, duration] = await Promise.all([
             hls.detectVideoCodec(decodedUrl).catch(() => ({ codec: 'unknown' })),
             hls.getVideoDuration(decodedUrl)

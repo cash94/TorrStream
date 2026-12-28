@@ -1,4 +1,4 @@
-const version = 'TorrStream.1.0.74';
+const version = 'TorrStream.1.0.75';
 // `TorrStream --version` — проверка новой сборки перед заменой (services/updater.js)
 if (process.argv.includes('--version')) { console.log(version); process.exit(0); }
 const express = require('express');
@@ -47,6 +47,8 @@ const { createMediaPrefsService } = require('./services/media-prefs.js');
 const { createSyncService } = require('./services/sync.js');
 const { createAccountsService } = require('./services/accounts.js');
 const { createAccessService } = require('./services/access.js');
+const { createGuardService, corsOptions, securityHeaders } = require('./services/guard.js');
+const { createOnlineService } = require('./services/online.js');
 const { createCleanupService } = require('./services/cleanup.js');
 const { createTimecodeRoutes } = require('./routes/timecodes.js');
 const { createMediaPrefsRoutes } = require('./routes/media-prefs.js');
@@ -63,6 +65,8 @@ const { createCatalogsRoutes } = require('./routes/catalogs.js');
 const { createDiagnosticsService } = require('./services/diagnostics.js');
 const { createDiagnosticsRoutes } = require('./routes/diagnostics.js');
 const { createTmdbRoutes } = require('./routes/tmdb.js');
+const { createStudiosService } = require('./services/studios.js');
+const { createStudiosRoutes } = require('./routes/studios.js');
 const { createTrailerRoutes } = require('./routes/trailers.js');
 const { createSearchSignRoutes } = require('./routes/search-sign.js');
 const { createBinariesService } = require('./services/binaries.js');
@@ -73,6 +77,7 @@ const { createFileInfoService } = require('./services/file-info.js');
 const { createFileInfoRoutes } = require('./routes/file-info.js');
 const { createApiProxyRoutes } = require('./routes/api-proxy.js');
 const { createSpeedtestRoutes } = require('./routes/speedtest.js');
+const { createAdminUiRoutes } = require('./routes/admin-ui.js');
 const { createProxyRoutes } = require('./routes/proxy.js');
 const { resolvePublicDir } = require('./lib/public-dir.js');
 const { createMsxRoutes } = require('./routes/msx.js');
@@ -207,14 +212,19 @@ ctx.services.sync = createSyncService(ctx);
 ctx.services.accounts = createAccountsService(ctx);
 // Вход по паролю (включается в админке) — после учёток: сессии берёт у них
 ctx.services.access = createAccessService(ctx);
+// Чужие данные, адреса домашней сети, лимиты запросов
+ctx.services.guard = createGuardService(ctx);
 // Очистка старых таймкодов, дорожек и неактивных клиентов (30 дней)
 ctx.services.cleanup = createCleanupService(ctx);
+ctx.services.online = createOnlineService(ctx);
 ctx.services.traffic = createTrafficService(ctx);
 ctx.services.diagnostics = createDiagnosticsService(ctx);
 // Адреса зеркал TMDB (apiproxy.json) — раньше tmdb, который их читает
 ctx.services.apiProxy = createApiProxyService(ctx);
 ctx.services.tmdb = createTmdbService(ctx);
 ctx.services.catalogs = createCatalogsService(ctx);
+// Подборки ряда «Студии» — раз в сутки в фоне
+ctx.services.studios = createStudiosService(ctx);
 ctx.services.binaries = createBinariesService(ctx);
 ctx.services.status = createStatusService(ctx);
 ctx.services.fileInfo = createFileInfoService(ctx);
@@ -246,19 +256,21 @@ console.log(`📁 HLS директория: ${HLS_DIR}`);
 // строками, пока у каждого был свой каталог. Теперь адрес у них общий.
 console.log(`🗄️ База данных: ${config.DB_PATH}`);
 
-app.use(cors({
-  origin: true,
-  credentials: true,
-  methods: 'GET, POST, PUT, DELETE, OPTIONS',
-  allowedHeaders: 'Origin, X-Requested-With, Content-Type, Accept, Range, Authorization',
-  exposedHeaders: 'Content-Length, Content-Range, X-Content-Duration'
-}));
+app.disable('x-powered-by');
+// Модули добавляют маршруты после errorHandler: их ошибки отдаёт сам Express,
+// и без этого клиент видел бы стек с путями на диске
+app.set('env', 'production');
+app.use(securityHeaders);
+// Каким сайтам отвечать — services/guard.js
+app.use(cors(corsOptions));
 
 app.use(express.json({ limit: '1mb' }));
 app.use(createClientIdMiddleware(ctx));
+app.use(ctx.services.online.middleware);
 // Вход по паролю: до всех маршрутов и раздачи /hls. Выключен в админке —
 // пропускает всё, как раньше
 app.use(ctx.services.access.gate);
+app.use(ctx.services.guard.clientGate);
 app.use(compression());
 app.use('/api', createHistoryRoutes(ctx));
 app.use('/api', createClientsRoutes(ctx));
@@ -271,6 +283,7 @@ app.use('/api', createTrafficRoutes(ctx));
 app.use('/api', createDiagnosticsRoutes(ctx));
 app.use('/api', createCatalogsRoutes(ctx));
 app.use('/api', createTmdbRoutes(ctx));
+app.use('/api', createStudiosRoutes(ctx));
 app.use('/api', createSmartHubRoutes(ctx));
 app.use('/api', createTrailerRoutes(ctx));
 app.use('/api', createSearchSignRoutes(ctx));
@@ -279,6 +292,7 @@ app.use('/api', createFileInfoRoutes(ctx));
 app.use('/api', createApiProxyRoutes(ctx));
 app.use('/api/speedtest', createSpeedtestRoutes(ctx));
 app.use(createMsxRoutes(ctx));
+app.use(createAdminUiRoutes());
 app.use(createProxyRoutes(ctx));
 app.use('/', createHlsRoutes(ctx));
 // Путь считается, а не берётся относительным: относительный 'public' разрешался
@@ -349,6 +363,7 @@ function shutdown() {
   ctx.services.accounts.stop();
   ctx.services.status.stop();
   ctx.services.catalogs.stop();
+  ctx.services.studios.stop();
   ctx.services.clients.stop();
   ctx.services.smarthub.stop();
   ctx.services.updater.stop();
@@ -473,6 +488,7 @@ async function startServer() {
     // Нет администратора — код для его создания в /potate (виден только тут)
     ctx.services.access.refreshSetupCode();
     ctx.services.cleanup.start();
+    ctx.services.studios.start();
     console.log(`🔒 Убедитесь, что порт ${PORT} открыт в брандмауэре`);
     console.log(`🌐 Адрес TorrStream в сети: http://${localIp}:${PORT}`);
     console.log(`📺 Вводить в приложении TorrStream или MSX на TV: http://${localIp}:${PORT}`);

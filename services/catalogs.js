@@ -5,7 +5,9 @@ const { promisify } = require('util');
 
 const gzipAsync = promisify(zlib.gzip);
 
+// Без прототипа: имя каталога приходит из адреса, и constructor — не каталог
 const CATALOG_SOURCES = {
+    __proto__: null,
     movie: 'https://cash94.github.io/releases/movies_id.json',
     tv: 'https://cash94.github.io/releases/tv_id.json',
     cartoons_tv: 'https://cash94.github.io/releases/cartoons_tv_id.json',
@@ -29,6 +31,7 @@ const CATALOG_SOURCES = {
 };
 
 const CATALOG_DISPLAY_NAMES = {
+    __proto__: null,
     movie: '🎬 Фильмы',
     tv: '📺 Сериалы',
     cartoons: '🦊 Мультфильмы',

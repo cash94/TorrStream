@@ -1,0 +1,1 @@
+{"success":true,"id":1,"receivedAt":[..],"clientId":"dev1","kind":"buffer_stall","signature":"buffer_stall|x","device":"TCL P725","appVersion":"1.1.52","report":{"kind":"buffer_stall","reason":"r","media":{"title":"Дюна"},"error":{"message":"m"}}}

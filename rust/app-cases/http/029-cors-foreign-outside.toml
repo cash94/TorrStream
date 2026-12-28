@@ -1,0 +1,19 @@
+[request]
+method = "GET"
+path = "/api/version"
+
+[request.headers]
+origin = "https://evil.example"
+x-forwarded-for = "8.8.8.8"
+
+[response]
+status = 200
+optional_headers = []
+
+[response.headers]
+access-control-allow-origin = "*"
+access-control-expose-headers = "Content-Length, Content-Range, X-Content-Duration"
+content-type = "application/json; charset=utf-8"
+etag = "[..]"
+vary = "Accept-Encoding"
+x-content-type-options = "nosniff"

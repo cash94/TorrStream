@@ -5,13 +5,6 @@ const {
 } = require('../lib/validation');
 const { AccountError } = require('../services/accounts.js');
 
-/** IP клиента — так же, как его определяет services/clients.js. */
-function clientIp(req) {
-    let ip = req.headers['x-forwarded-for'] || req.ip || (req.connection && req.connection.remoteAddress) || 'unknown';
-    if (ip.includes(',')) ip = ip.split(',')[0].trim();
-    return ip.replace(/^::ffff:/, '');
-}
-
 /** Токен сессии: заголовок Authorization: Bearer <token>. */
 function bearer(req) {
     const h = req.headers.authorization || '';
@@ -23,6 +16,7 @@ function createAccountsRoutes(ctx) {
     const router = Router();
     const accounts = ctx.services.accounts;
     const access = ctx.services.access;
+    const guard = ctx.services.guard;
 
     // Ошибки сервиса — в ответ с их статусом; остальное — 500 без подробностей.
     // Ответ с токеном сессии ставит ещё и cookie ts_auth: с ней проходят
@@ -42,7 +36,14 @@ function createAccountsRoutes(ctx) {
         }
     };
 
-    const meta = (req) => ({ ip: clientIp(req), userAgent: req.headers['user-agent'] });
+    // clientId устройства — для слияния его данных с учёткой. Данные чужой
+    // учётки так не забрать: её clientId без входа в неё отбрасываем
+    const meta = (req) => {
+        const m = { ip: guard.addressOf(req), userAgent: req.headers['user-agent'] };
+        const id = req.validated && req.validated.clientId;
+        if (id && !guard.canUseClient(req, id)) m.clientId = undefined;
+        return m;
+    };
 
     // POST /api/account/register  { login, password, clientId? }
     router.post('/account/register', validate(accountRegisterSchema, 'body'), handle((req) =>

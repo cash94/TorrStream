@@ -1,0 +1,313 @@
+{"name":"001-version","method":"GET","path":"/api/version","headers":{}}
+{"name":"002-version-case","method":"GET","path":"/API/Version/","headers":{}}
+{"name":"003-index","method":"GET","path":"/","headers":{}}
+{"name":"004-index-local","method":"GET","path":"/?local=1","headers":{}}
+{"name":"005-worker","method":"GET","path":"/catalog-worker.js","headers":{}}
+{"name":"006-worker-local","method":"GET","path":"/catalog-worker.js?local=1","headers":{}}
+{"name":"007-worker-none","method":"GET","path":"/torrents-worker.js?local=1","headers":{}}
+{"name":"008-static","method":"GET","path":"/js/catalog-worker.js","headers":{}}
+{"name":"009-static-ico","method":"GET","path":"/favicon.ico","headers":{}}
+{"name":"010-static-none","method":"GET","path":"/js/none.js","headers":{}}
+{"name":"011-dotfile","method":"GET","path":"/.env","headers":{}}
+{"name":"012-traversal","method":"GET","path":"/js/..%2f..%2ft.db","headers":{}}
+{"name":"013-msx","method":"GET","path":"/msx/start.json","headers":{"host":"tv.local:3000"}}
+{"name":"014-msx-icon","method":"GET","path":"/msx/icon.png","headers":{}}
+{"name":"015-unknown","method":"GET","path":"/api/unknown","headers":{}}
+{"name":"016-unknown-post","method":"POST","path":"/api/unknown","headers":{"content-type":"application/json"},"body":"{}"}
+{"name":"017-potate","method":"GET","path":"/potate","headers":{}}
+{"name":"018-potate-css","method":"GET","path":"/potate/app.css","headers":{}}
+{"name":"019-potate-js","method":"GET","path":"/potate/app.js","headers":{}}
+{"name":"020-potate-font","method":"GET","path":"/potate/inter-latin.woff2","headers":{}}
+{"name":"021-potate-none","method":"GET","path":"/potate/none.js","headers":{}}
+{"name":"022-bad-json","method":"POST","path":"/api/history/add","headers":{"content-type":"application/json"},"body":"{\"a\":"}
+{"name":"023-bad-json-null","method":"POST","path":"/api/history/add","headers":{"content-type":"application/json"},"body":"null"}
+{"name":"024-form-body","method":"POST","path":"/api/history/add","headers":{"content-type":"application/x-www-form-urlencoded"},"body":"a=1"}
+{"name":"025-preflight","method":"OPTIONS","path":"/api/history","headers":{"origin":"https://cash94.github.io","access-control-request-method":"GET"}}
+{"name":"026-preflight-foreign","method":"OPTIONS","path":"/api/history","headers":{"origin":"https://evil.example","access-control-request-method":"GET"}}
+{"name":"027-cors-mirror","method":"GET","path":"/api/version","headers":{"origin":"https://cash94.github.io"}}
+{"name":"028-cors-foreign","method":"GET","path":"/api/version","headers":{"origin":"https://evil.example"}}
+{"name":"029-cors-foreign-outside","method":"GET","path":"/api/version","headers":{"origin":"https://evil.example","x-forwarded-for":"8.8.8.8"}}
+{"name":"030-cors-lan","method":"GET","path":"/api/version","headers":{"origin":"http://192.168.1.5:3000"}}
+{"name":"031-config","method":"GET","path":"/api/client/config?clientId=dev1","headers":{}}
+{"name":"032-config-none","method":"GET","path":"/api/client/config?clientId=brand-new","headers":{}}
+{"name":"033-config-bad-id","method":"GET","path":"/api/client/config?clientId=../x","headers":{}}
+{"name":"034-config-array","method":"GET","path":"/api/client/config?clientId=a&clientId=b","headers":{}}
+{"name":"035-config-foreign","method":"GET","path":"/api/client/config?clientId=acc_mama","headers":{}}
+{"name":"036-config-mine","method":"GET","path":"/api/client/config?clientId=acc_mama","headers":{"authorization":"Bearer bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}
+{"name":"037-config-by-admin","method":"GET","path":"/api/client/config?clientId=acc_mama","headers":{"authorization":"Bearer aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}
+{"name":"038-config-save","method":"POST","path":"/api/client/config","headers":{"content-type":"application/json"},"body":"{\"clientId\":\"dev1\",\"url\":\"http://192.168.1.9:8090\",\"authEnabled\":true,\"login\":\"u\",\"password\":\"p\"}"}
+{"name":"039-config-saved","method":"GET","path":"/api/client/config?clientId=dev1","headers":{}}
+{"name":"040-config-bad-url","method":"POST","path":"/api/client/config","headers":{"content-type":"application/json"},"body":"{\"clientId\":\"dev1\",\"url\":\"javascript:alert(1)\"}"}
+{"name":"041-config-bad-types","method":"POST","path":"/api/client/config","headers":{"content-type":"application/json"},"body":"{\"clientId\":\"dev1\",\"url\":5,\"authEnabled\":\"yes\"}"}
+{"name":"042-config-anon","method":"POST","path":"/api/client/config","headers":{"content-type":"application/json"},"body":"{\"url\":\"\"}"}
+{"name":"043-clients-anon","method":"GET","path":"/api/clients","headers":{}}
+{"name":"044-clients-user","method":"GET","path":"/api/clients","headers":{"authorization":"Bearer bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}
+{"name":"045-history","method":"GET","path":"/api/history?clientId=dev1","headers":{}}
+{"name":"046-history-foreign","method":"GET","path":"/api/history?clientId=acc_mama","headers":{}}
+{"name":"047-history-mine","method":"GET","path":"/api/history?clientId=acc_mama","headers":{"authorization":"Bearer bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}
+{"name":"048-history-add","method":"POST","path":"/api/history/add","headers":{"content-type":"application/json"},"body":"{\"clientId\":\"dev1\",\"tmdbId\":77,\"title\":\"Новый «фильм»\",\"mediaType\":\"movie\",\"posterPath\":\"/n.jpg\"}"}
+{"name":"049-history-add-again","method":"POST","path":"/api/history/add","headers":{"content-type":"application/json"},"body":"{\"clientId\":\"dev1\",\"tmdbId\":\"1001\",\"title\":\"Дюна 2\",\"mediaType\":\"movie\",\"posterPath\":null}"}
+{"name":"050-history-add-bad","method":"POST","path":"/api/history/add","headers":{"content-type":"application/json"},"body":"{\"clientId\":\"dev1\",\"tmdbId\":{},\"title\":\"\",\"mediaType\":\"book\"}"}
+{"name":"051-history-add-empty","method":"POST","path":"/api/history/add","headers":{"content-type":"application/json"},"body":"{}"}
+{"name":"052-history-after","method":"GET","path":"/api/history?clientId=dev1","headers":{}}
+{"name":"053-history-remove","method":"POST","path":"/api/history/remove?clientId=dev1","headers":{"content-type":"application/json"},"body":"{\"clientId\":\"dev1\",\"tmdbId\":\"1002\",\"mediaType\":\"movie\"}"}
+{"name":"054-history-remove-del","method":"DELETE","path":"/api/history/remove?clientId=dev1","headers":{"content-type":"application/json"},"body":"{\"clientId\":\"dev1\",\"tmdbId\":\"1002\",\"mediaType\":\"movie\"}"}
+{"name":"055-history-clear","method":"POST","path":"/api/history/clear?clientId=dev1","headers":{"content-type":"application/json"},"body":"{\"clientId\":\"dev1\",\"tmdbId\":\"1002\",\"mediaType\":\"movie\"}"}
+{"name":"056-history-clear-del","method":"DELETE","path":"/api/history/clear?clientId=dev1","headers":{"content-type":"application/json"},"body":"{\"clientId\":\"dev1\",\"tmdbId\":\"1002\",\"mediaType\":\"movie\"}"}
+{"name":"057-history-end","method":"GET","path":"/api/history?clientId=dev1","headers":{}}
+{"name":"058-popular","method":"GET","path":"/api/history/popular-weekly","headers":{}}
+{"name":"059-history-stats-anon","method":"GET","path":"/api/history/stats","headers":{}}
+{"name":"060-history-stats","method":"GET","path":"/api/history/stats","headers":{"authorization":"Bearer aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}
+{"name":"061-history-by-admin","method":"GET","path":"/api/admin/history/acc_mama","headers":{"authorization":"Bearer aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}
+{"name":"062-tc","method":"GET","path":"/api/timecode/get?clientId=dev1&hash=hash1hash1&fileId=1","headers":{}}
+{"name":"063-tc-link","method":"GET","path":"/api/timecode/get?clientId=dev1&hash=hash2hash2&fileId=3","headers":{}}
+{"name":"064-tc-other-release","method":"GET","path":"/api/timecode/get?clientId=dev1&hash=hash9hash9&fileId=1&mediaKey=tv:2001:1:3","headers":{}}
+{"name":"065-tc-none","method":"GET","path":"/api/timecode/get?clientId=dev1&hash=zzz&fileId=1","headers":{}}
+{"name":"066-tc-bad","method":"GET","path":"/api/timecode/get?clientId=dev1","headers":{}}
+{"name":"067-tc-bad-key","method":"GET","path":"/api/timecode/get?clientId=dev1&hash=hash1hash1&fileId=1&mediaKey=xx","headers":{}}
+{"name":"068-tc-save","method":"POST","path":"/api/timecode/save","headers":{"content-type":"application/json"},"body":"{\"clientId\":\"dev1\",\"hash\":\"hash1hash1\",\"fileId\":1,\"timecode\":100.25,\"duration\":7200,\"mediaKey\":\"movie:1001\"}"}
+{"name":"069-tc-saved","method":"GET","path":"/api/timecode/get?clientId=dev1&hash=hash1hash1&fileId=1","headers":{}}
+{"name":"070-tc-shared","method":"GET","path":"/api/timecode/get?clientId=dev1&hash=hash7hash7&fileId=1&mediaKey=movie:1001","headers":{}}
+{"name":"071-tc-save-bad","method":"POST","path":"/api/timecode/save","headers":{"content-type":"application/json"},"body":"{\"clientId\":\"dev1\",\"hash\":\"h\",\"fileId\":\"1\",\"timecode\":-1}"}
+{"name":"072-tc-save-text","method":"POST","path":"/api/timecode/save","headers":{"content-type":"application/json"},"body":"{\"clientId\":\"dev1\",\"hash\":\"h\",\"fileId\":\"1\",\"timecode\":\"x\"}"}
+{"name":"073-tc-batch","method":"POST","path":"/api/timecode/batch","headers":{"content-type":"application/json"},"body":"{\"clientId\":\"dev1\",\"hash\":\"hash1hash1\",\"fileIds\":[\"1\",\"2\",3],\"mediaKeys\":{\"3\":\"tv:2001:1:3\"}}"}
+{"name":"074-tc-batch-bad","method":"POST","path":"/api/timecode/batch","headers":{"content-type":"application/json"},"body":"{\"clientId\":\"dev1\",\"hash\":\"hash1hash1\",\"fileIds\":\"x\"}"}
+{"name":"075-tc-list","method":"GET","path":"/api/timecode/list?clientId=dev1","headers":{}}
+{"name":"076-tc-list-foreign","method":"GET","path":"/api/timecode/list?clientId=acc_mama","headers":{}}
+{"name":"077-tc-delete","method":"DELETE","path":"/api/timecode/delete?clientId=dev1&hash=hash1hash1&fileId=1","headers":{"content-type":"application/json"},"body":"{\"clientId\":\"dev1\",\"hash\":\"hash1hash1\",\"fileId\":\"1\"}"}
+{"name":"078-prefs","method":"GET","path":"/api/media/prefs/get?clientId=dev1&hash=hash1hash1&fileId=1","headers":{}}
+{"name":"079-prefs-inherit","method":"GET","path":"/api/media/prefs/get?clientId=dev1&hash=hash1hash1&fileId=9","headers":{}}
+{"name":"080-prefs-none","method":"GET","path":"/api/media/prefs/get?clientId=dev1&hash=zz&fileId=9","headers":{}}
+{"name":"081-audio","method":"GET","path":"/api/audio/pref/get?clientId=dev1&hash=hash1hash1&fileId=1","headers":{}}
+{"name":"082-sub","method":"GET","path":"/api/subtitle/pref/get?clientId=dev1&hash=hash1hash1&fileId=1","headers":{}}
+{"name":"083-audio-save","method":"POST","path":"/api/audio/pref/save","headers":{"content-type":"application/json"},"body":"{\"clientId\":\"dev1\",\"hash\":\"hash1hash1\",\"fileId\":\"1\",\"audioTrack\":3}"}
+{"name":"084-audio-save-bad","method":"POST","path":"/api/audio/pref/save","headers":{"content-type":"application/json"},"body":"{\"clientId\":\"dev1\",\"hash\":\"hash1hash1\",\"fileId\":\"1\",\"audioTrack\":1.5}"}
+{"name":"085-sub-save","method":"POST","path":"/api/subtitle/pref/save","headers":{"content-type":"application/json"},"body":"{\"clientId\":\"dev1\",\"hash\":\"hash1hash1\",\"fileId\":1,\"subtitleTrack\":-1}"}
+{"name":"086-prefs-after","method":"GET","path":"/api/media/prefs/get?clientId=dev1&hash=hash1hash1&fileId=1","headers":{}}
+{"name":"087-audio-delete","method":"DELETE","path":"/api/audio/pref/delete","headers":{"content-type":"application/json"},"body":"{\"clientId\":\"dev1\",\"hash\":\"hash1hash1\",\"fileId\":\"1\"}"}
+{"name":"088-audio-gone","method":"GET","path":"/api/audio/pref/get?clientId=dev1&hash=hash1hash1&fileId=1","headers":{}}
+{"name":"089-fileinfo","method":"GET","path":"/api/file/info?clientId=dev1&hash=hash1hash1&fileId=1","headers":{}}
+{"name":"090-fileinfo-probe","method":"GET","path":"/api/file/info?clientId=dev1&hash=hash2hash2&fileId=3","headers":{}}
+{"name":"091-fileinfo-no-server","method":"GET","path":"/api/file/info?clientId=brand-new&hash=q1&fileId=3","headers":{}}
+{"name":"092-fileinfo-bad","method":"GET","path":"/api/file/info?clientId=dev1","headers":{}}
+{"name":"093-prepare","method":"GET","path":"/api/playback/prepare?clientId=dev1&hash=hash1hash1&fileId=1&timecode=1","headers":{}}
+{"name":"094-prepare-none","method":"GET","path":"/api/playback/prepare?clientId=brand-new&hash=q2&fileId=3","headers":{}}
+{"name":"095-sync-create","method":"POST","path":"/api/sync/create","headers":{"content-type":"application/json"},"body":"{\"code\":\"stend_code\",\"clientId\":\"dev1\"}"}
+{"name":"096-sync-verify","method":"POST","path":"/api/sync/verify","headers":{"content-type":"application/json"},"body":"{\"code\":\"stend_code\"}"}
+{"name":"097-sync-wrong","method":"POST","path":"/api/sync/verify","headers":{"content-type":"application/json"},"body":"{\"code\":\"other\"}"}
+{"name":"098-sync-bad","method":"POST","path":"/api/sync/verify","headers":{"content-type":"application/json"},"body":"{\"code\":\"а б\"}"}
+{"name":"099-sync-foreign","method":"POST","path":"/api/sync/create","headers":{"content-type":"application/json"},"body":"{\"code\":\"x\",\"clientId\":\"acc_mama\"}"}
+{"name":"100-me-anon","method":"GET","path":"/api/account/me","headers":{}}
+{"name":"101-me","method":"GET","path":"/api/account/me","headers":{"authorization":"Bearer bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}
+{"name":"102-me-cookie","method":"GET","path":"/api/account/me","headers":{"cookie":"x=1; ts_auth=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}
+{"name":"103-login-wrong","method":"POST","path":"/api/account/login","headers":{"content-type":"application/json"},"body":"{\"login\":\"mama\",\"password\":\"нет-не-он\"}"}
+{"name":"104-login-empty","method":"POST","path":"/api/account/login","headers":{"content-type":"application/json"},"body":"{}"}
+{"name":"105-login-bad-type","method":"POST","path":"/api/account/login","headers":{"content-type":"application/json"},"body":"{\"login\":5,\"password\":\"x\"}"}
+{"name":"106-register-short","method":"POST","path":"/api/account/register","headers":{"content-type":"application/json"},"body":"{\"login\":\"x\",\"password\":\"1\"}"}
+{"name":"107-register-taken","method":"POST","path":"/api/account/register","headers":{"content-type":"application/json"},"body":"{\"login\":\"MAMA\",\"password\":\"stend-test-1\"}"}
+{"name":"108-recover-wrong","method":"POST","path":"/api/account/recover/check","headers":{"content-type":"application/json"},"body":"{\"code\":\"AAAA-BBBB\"}"}
+{"name":"109-recover-reset-wrong","method":"POST","path":"/api/account/recover/reset","headers":{"content-type":"application/json"},"body":"{\"code\":\"AAAA\",\"password\":\"stend-test-1\"}"}
+{"name":"110-logout-anon","method":"POST","path":"/api/account/logout","headers":{"content-type":"application/json"},"body":"{}"}
+{"name":"111-auth-status","method":"GET","path":"/api/auth/status","headers":{}}
+{"name":"112-auth-status-user","method":"GET","path":"/api/auth/status","headers":{"authorization":"Bearer bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}
+{"name":"113-auth-status-outside","method":"GET","path":"/api/auth/status","headers":{"x-forwarded-for":"8.8.8.8"}}
+{"name":"114-admin-state","method":"GET","path":"/api/admin/state","headers":{}}
+{"name":"115-admin-state-admin","method":"GET","path":"/api/admin/state","headers":{"authorization":"Bearer aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}
+{"name":"116-setup-exists","method":"POST","path":"/api/admin/setup","headers":{"content-type":"application/json"},"body":"{\"login\":\"second\",\"password\":\"stend-test-1\"}"}
+{"name":"117-anon-users","method":"GET","path":"/api/admin/users","headers":{}}
+{"name":"118-user-users","method":"GET","path":"/api/admin/users","headers":{"authorization":"Bearer bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}
+{"name":"119-anon-cleanup","method":"GET","path":"/api/admin/cleanup","headers":{}}
+{"name":"120-user-cleanup","method":"GET","path":"/api/admin/cleanup","headers":{"authorization":"Bearer bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}
+{"name":"121-anon-hls-cache","method":"GET","path":"/api/admin/hls-cache","headers":{}}
+{"name":"122-user-hls-cache","method":"GET","path":"/api/admin/hls-cache","headers":{"authorization":"Bearer bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}
+{"name":"123-anon-hls-tracks","method":"GET","path":"/api/admin/hls-tracks","headers":{}}
+{"name":"124-user-hls-tracks","method":"GET","path":"/api/admin/hls-tracks","headers":{"authorization":"Bearer bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}
+{"name":"125-anon-modules","method":"GET","path":"/api/modules","headers":{}}
+{"name":"126-user-modules","method":"GET","path":"/api/modules","headers":{"authorization":"Bearer bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}
+{"name":"127-anon-traffic","method":"GET","path":"/api/traffic/months","headers":{}}
+{"name":"128-user-traffic","method":"GET","path":"/api/traffic/months","headers":{"authorization":"Bearer bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}
+{"name":"129-anon-diag","method":"GET","path":"/api/admin/diagnostics/summary","headers":{}}
+{"name":"130-user-diag","method":"GET","path":"/api/admin/diagnostics/summary","headers":{"authorization":"Bearer bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}
+{"name":"131-anon-update","method":"GET","path":"/api/admin/update","headers":{}}
+{"name":"132-user-update","method":"GET","path":"/api/admin/update","headers":{"authorization":"Bearer bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}
+{"name":"133-anon-status","method":"GET","path":"/status","headers":{}}
+{"name":"134-user-status","method":"GET","path":"/status","headers":{"authorization":"Bearer bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}
+{"name":"135-anon-load","method":"GET","path":"/api/status/load","headers":{}}
+{"name":"136-user-load","method":"GET","path":"/api/status/load","headers":{"authorization":"Bearer bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}
+{"name":"137-anon-settings","method":"POST","path":"/api/admin/settings","headers":{"content-type":"application/json"},"body":"{}"}
+{"name":"138-user-settings","method":"POST","path":"/api/admin/settings","headers":{"authorization":"Bearer bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","content-type":"application/json"},"body":"{}"}
+{"name":"139-anon-catalogs-update","method":"POST","path":"/api/catalogs/update-all","headers":{"content-type":"application/json"},"body":"{}"}
+{"name":"140-user-catalogs-update","method":"POST","path":"/api/catalogs/update-all","headers":{"authorization":"Bearer bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","content-type":"application/json"},"body":"{}"}
+{"name":"141-anon-tmdb-refresh","method":"POST","path":"/api/tmdb/cache/refresh","headers":{"content-type":"application/json"},"body":"{}"}
+{"name":"142-user-tmdb-refresh","method":"POST","path":"/api/tmdb/cache/refresh","headers":{"authorization":"Bearer bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","content-type":"application/json"},"body":"{}"}
+{"name":"143-anon-apiproxy-reload","method":"POST","path":"/api/apiproxy/reload","headers":{"content-type":"application/json"},"body":"{}"}
+{"name":"144-user-apiproxy-reload","method":"POST","path":"/api/apiproxy/reload","headers":{"authorization":"Bearer bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","content-type":"application/json"},"body":"{}"}
+{"name":"145-users","method":"GET","path":"/api/admin/users","headers":{"authorization":"Bearer aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}
+{"name":"146-user-bad-role","method":"POST","path":"/api/admin/users","headers":{"authorization":"Bearer aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","content-type":"application/json"},"body":"{\"login\":\"papa\",\"password\":\"stend-test-1\",\"role\":\"root\"}"}
+{"name":"147-user-taken","method":"POST","path":"/api/admin/users","headers":{"authorization":"Bearer aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","content-type":"application/json"},"body":"{\"login\":\"Mama\",\"password\":\"stend-test-1\"}"}
+{"name":"148-user-last-admin","method":"POST","path":"/api/admin/users/1","headers":{"authorization":"Bearer aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","content-type":"application/json"},"body":"{\"role\":\"user\"}"}
+{"name":"149-user-none","method":"POST","path":"/api/admin/users/99","headers":{"authorization":"Bearer aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","content-type":"application/json"},"body":"{\"role\":\"user\"}"}
+{"name":"150-user-nan","method":"POST","path":"/api/admin/users/abc","headers":{"authorization":"Bearer aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","content-type":"application/json"},"body":"{\"role\":\"user\"}"}
+{"name":"151-user-self","method":"DELETE","path":"/api/admin/users/1","headers":{"authorization":"Bearer aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}
+{"name":"152-user-nothing","method":"POST","path":"/api/admin/users/2","headers":{"authorization":"Bearer aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","content-type":"application/json"},"body":"{}"}
+{"name":"153-settings-bad","method":"POST","path":"/api/admin/settings","headers":{"authorization":"Bearer aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","content-type":"application/json"},"body":"{\"trustedProxies\":[\"чушь\"]}"}
+{"name":"154-settings-proxies","method":"POST","path":"/api/admin/settings","headers":{"authorization":"Bearer aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","content-type":"application/json"},"body":"{\"trustedProxies\":[\"10.9.0.0/16\",\" \"],\"authEnabled\":\"x\"}"}
+{"name":"155-settings-empty","method":"POST","path":"/api/admin/settings","headers":{"authorization":"Bearer aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","content-type":"application/json"},"body":"{}"}
+{"name":"156-tracks-set","method":"POST","path":"/api/admin/hls-tracks","headers":{"authorization":"Bearer aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","content-type":"application/json"},"body":"{\"audio\":3,\"subs\":\"2\"}"}
+{"name":"157-tracks-bad","method":"POST","path":"/api/admin/hls-tracks","headers":{"authorization":"Bearer aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","content-type":"application/json"},"body":"{\"audio\":99}"}
+{"name":"158-tracks","method":"GET","path":"/api/admin/hls-tracks","headers":{"authorization":"Bearer aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}
+{"name":"159-cleanup","method":"GET","path":"/api/admin/cleanup","headers":{"authorization":"Bearer aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}
+{"name":"160-traffic-months","method":"GET","path":"/api/traffic/months","headers":{"authorization":"Bearer aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}
+{"name":"161-traffic-clients","method":"GET","path":"/api/traffic/clients?month=2026-11","headers":{"authorization":"Bearer aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}
+{"name":"162-traffic-bad","method":"GET","path":"/api/traffic/clients?month=2026","headers":{"authorization":"Bearer aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}
+{"name":"163-traffic-client","method":"GET","path":"/api/traffic/client/dev1","headers":{"authorization":"Bearer aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}
+{"name":"164-traffic-client-none","method":"GET","path":"/api/traffic/client/nobody","headers":{"authorization":"Bearer aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}
+{"name":"165-diag-summary","method":"GET","path":"/api/admin/diagnostics/summary?days=7","headers":{"authorization":"Bearer aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}
+{"name":"166-diag-list","method":"GET","path":"/api/admin/diagnostics?limit=2","headers":{"authorization":"Bearer aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}
+{"name":"167-diag-one","method":"GET","path":"/api/admin/diagnostics/1","headers":{"authorization":"Bearer aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}
+{"name":"168-diag-none","method":"GET","path":"/api/admin/diagnostics/999","headers":{"authorization":"Bearer aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}
+{"name":"169-diag-word","method":"GET","path":"/api/admin/diagnostics/abc","headers":{"authorization":"Bearer aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}
+{"name":"170-diag-filter","method":"GET","path":"/api/admin/diagnostics?signature=buffer_stall%7Cx&limit=1","headers":{"authorization":"Bearer aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}
+{"name":"171-diag-outside","method":"GET","path":"/api/admin/diagnostics","headers":{"x-forwarded-for":"8.8.8.8"}}
+{"name":"172-diag-export","method":"GET","path":"/api/admin/diagnostics/export","headers":{"authorization":"Bearer aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}
+{"name":"173-diag-send","method":"POST","path":"/api/diagnostics","headers":{"content-type":"application/json"},"body":"{\"kind\":\"user_report\",\"reason\":\"проба\",\"app\":{\"version\":\"1.1.52\"},\"device\":{\"manufacturer\":\"A\",\"model\":\"B\"}}"}
+{"name":"174-diag-send-bad","method":"POST","path":"/api/diagnostics","headers":{"content-type":"application/json"},"body":"{\"nope\":1}"}
+{"name":"175-diag-delete","method":"DELETE","path":"/api/admin/diagnostics?signature=buffer_stall%7Cx","headers":{"authorization":"Bearer aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}
+{"name":"176-server-streams","method":"GET","path":"/api/server/streams","headers":{}}
+{"name":"177-server-streams-out","method":"GET","path":"/api/server/streams","headers":{"x-forwarded-for":"8.8.8.8"}}
+{"name":"178-catalogs","method":"GET","path":"/api/catalogs","headers":{}}
+{"name":"179-catalogs-status","method":"GET","path":"/api/catalogs/status","headers":{}}
+{"name":"180-catalog","method":"GET","path":"/api/catalog/movie","headers":{}}
+{"name":"181-catalog-none","method":"GET","path":"/api/catalog/none","headers":{}}
+{"name":"182-catalog-proto","method":"GET","path":"/api/catalog/__proto__","headers":{}}
+{"name":"183-catalog-items","method":"GET","path":"/api/catalog/movie/items?offset=1&limit=1","headers":{}}
+{"name":"184-catalog-items-all","method":"GET","path":"/api/catalog/tv/items","headers":{}}
+{"name":"185-catalog-items-search","method":"GET","path":"/api/catalog/movie/items?search=%D0%B4%D0%B2%D0%B0","headers":{}}
+{"name":"186-catalog-item","method":"GET","path":"/api/catalog/movie/item/12","headers":{}}
+{"name":"187-catalog-item-none","method":"GET","path":"/api/catalog/movie/item/999","headers":{}}
+{"name":"188-catalog-304","method":"GET","path":"/api/catalog/movie","headers":{"if-none-match":"\"etag-movie\""}}
+{"name":"189-studios","method":"GET","path":"/api/studios","headers":{}}
+{"name":"190-studio","method":"GET","path":"/api/studios/netflix","headers":{}}
+{"name":"191-studio-304","method":"GET","path":"/api/studios/netflix","headers":{"if-none-match":"\"studio-etag\""}}
+{"name":"192-studio-none","method":"GET","path":"/api/studios/none","headers":{}}
+{"name":"193-tmdb-search","method":"GET","path":"/api/tmdb/search?query=%D0%B4%D1%8E%D0%BD%D0%B0&type=movie","headers":{}}
+{"name":"194-tmdb-search-tv","method":"GET","path":"/api/tmdb/search?query=x&type=tv&year=2020","headers":{}}
+{"name":"195-tmdb-search-empty","method":"GET","path":"/api/tmdb/search?query=%D0%BF%D1%83%D1%81%D1%82%D0%BE&type=movie","headers":{}}
+{"name":"196-tmdb-search-bad","method":"GET","path":"/api/tmdb/search?query=&type=x","headers":{}}
+{"name":"197-tmdb-search-all","method":"GET","path":"/api/tmdb/search/all?query=x","headers":{}}
+{"name":"198-tmdb-search-all-type","method":"GET","path":"/api/tmdb/search/all?query=x&type=movie","headers":{}}
+{"name":"199-tmdb-details","method":"GET","path":"/api/tmdb/details?id=11&type=movie","headers":{}}
+{"name":"200-tmdb-details-cached","method":"GET","path":"/api/tmdb/details?id=11&type=movie","headers":{}}
+{"name":"201-tmdb-details-tv","method":"GET","path":"/api/tmdb/details?id=12&type=tv","headers":{}}
+{"name":"202-tmdb-details-404","method":"GET","path":"/api/tmdb/details?id=404&type=movie","headers":{}}
+{"name":"203-tmdb-details-500","method":"GET","path":"/api/tmdb/details?id=500&type=movie","headers":{}}
+{"name":"204-tmdb-details-bad","method":"GET","path":"/api/tmdb/details?id=x&type=movie","headers":{}}
+{"name":"205-tmdb-item","method":"GET","path":"/api/tmdb/item?id=13&type=movie","headers":{}}
+{"name":"206-tmdb-item-cached","method":"GET","path":"/api/tmdb/item?id=13&type=movie","headers":{}}
+{"name":"207-tmdb-item-tv","method":"GET","path":"/api/tmdb/item?id=14&type=tv","headers":{}}
+{"name":"208-tmdb-item-404","method":"GET","path":"/api/tmdb/item?id=404&type=tv","headers":{}}
+{"name":"209-tmdb-logo","method":"GET","path":"/api/tmdb/logo?id=11&type=movie","headers":{}}
+{"name":"210-tmdb-logo-tv","method":"GET","path":"/api/tmdb/logo?id=15&type=tv","headers":{}}
+{"name":"211-tmdb-logo-404","method":"GET","path":"/api/tmdb/logo?id=404&type=movie","headers":{}}
+{"name":"212-tmdb-items","method":"GET","path":"/api/tmdb/items?ids=movie_13,tv_14","headers":{}}
+{"name":"213-tmdb-items-bad","method":"GET","path":"/api/tmdb/items","headers":{}}
+{"name":"214-tmdb-season","method":"GET","path":"/api/tmdb/season?id=12&seasonNumber=1","headers":{}}
+{"name":"215-tmdb-season-404","method":"GET","path":"/api/tmdb/season?id=404&seasonNumber=1","headers":{}}
+{"name":"216-tmdb-season-bad","method":"GET","path":"/api/tmdb/season?id=12","headers":{}}
+{"name":"217-tmdb-seasons","method":"GET","path":"/api/tmdb/seasons?id=12","headers":{}}
+{"name":"218-tmdb-person","method":"GET","path":"/api/tmdb/person/credits?id=5&role=cast","headers":{}}
+{"name":"219-tmdb-person-crew","method":"GET","path":"/api/tmdb/person/credits?id=5&role=crew","headers":{}}
+{"name":"220-tmdb-person-404","method":"GET","path":"/api/tmdb/person/credits?id=404","headers":{}}
+{"name":"221-tmdb-parts","method":"GET","path":"/api/tmdb/collection/parts?id=77","headers":{}}
+{"name":"222-tmdb-parts-404","method":"GET","path":"/api/tmdb/collection/parts?id=404","headers":{}}
+{"name":"223-tmdb-discover","method":"GET","path":"/api/tmdb/discover?type=movie&with_genres=28,12&page=2","headers":{}}
+{"name":"224-tmdb-discover-again","method":"GET","path":"/api/tmdb/discover?type=movie&with_genres=28,12&page=2","headers":{}}
+{"name":"225-tmdb-discover-bad-type","method":"GET","path":"/api/tmdb/discover?type=x","headers":{}}
+{"name":"226-tmdb-discover-bad-filter","method":"GET","path":"/api/tmdb/discover?type=tv&with_genres=%3Cx%3E","headers":{}}
+{"name":"227-tmdb-discover-unknown","method":"GET","path":"/api/tmdb/discover?type=tv&api_key=zzz","headers":{}}
+{"name":"228-tmdb-trending","method":"GET","path":"/api/tmdb/collection?preset=trending_week","headers":{}}
+{"name":"229-tmdb-pop-tv","method":"GET","path":"/api/tmdb/collection?preset=popular_tv&page=2","headers":{}}
+{"name":"230-tmdb-preset-bad","method":"GET","path":"/api/tmdb/collection?preset=zzz","headers":{}}
+{"name":"231-tmdb-sync","method":"GET","path":"/api/tmdb/details/sync","headers":{"authorization":"Bearer aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}
+{"name":"232-client-config","method":"GET","path":"/api/client-config","headers":{}}
+{"name":"233-trailer","method":"GET","path":"/api/trailer/cache?id=1001&type=movie","headers":{}}
+{"name":"234-trailer-old","method":"GET","path":"/api/trailer/cache?id=1002&type=movie","headers":{}}
+{"name":"235-trailer-bad","method":"GET","path":"/api/trailer/cache?id=x&type=movie","headers":{}}
+{"name":"236-trailer-save","method":"POST","path":"/api/trailer/cache","headers":{"content-type":"application/json"},"body":"{\"id\":5,\"type\":\"tv\",\"videoId\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"title\":\"Т\"}"}
+{"name":"237-trailer-saved","method":"GET","path":"/api/trailer/cache?id=5&type=tv","headers":{}}
+{"name":"238-trailer-save-none","method":"POST","path":"/api/trailer/cache","headers":{"content-type":"application/json"},"body":"{\"id\":\"6\",\"type\":\"tv\",\"videoId\":null}"}
+{"name":"239-trailer-saved-none","method":"GET","path":"/api/trailer/cache?id=6&type=tv","headers":{}}
+{"name":"240-trailer-save-bad","method":"POST","path":"/api/trailer/cache","headers":{"content-type":"application/json"},"body":"{\"id\":\"6\",\"type\":\"tv\",\"videoId\":\"<script>\"}"}
+{"name":"241-trailer-delete","method":"DELETE","path":"/api/trailer/cache?id=5&type=tv","headers":{}}
+{"name":"242-sign-bad","method":"GET","path":"/api/search-sign","headers":{}}
+{"name":"243-sign-long","method":"GET","path":"/api/search-sign?q=xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx","headers":{}}
+{"name":"244-speed-no-url","method":"GET","path":"/api/speedtest/measure-torrserver","headers":{}}
+{"name":"245-speed-bad-url","method":"GET","path":"/api/speedtest/measure-torrserver?url=ftp://x","headers":{}}
+{"name":"246-speed-meta","method":"GET","path":"/api/speedtest/measure-torrserver?url=http://169.254.169.254/","headers":{}}
+{"name":"247-speed-outside","method":"GET","path":"/api/speedtest/measure-torrserver?url=http://127.0.0.1:9/","headers":{"x-forwarded-for":"8.8.8.8"}}
+{"name":"248-hub-register","method":"POST","path":"/api/smarthub/register","headers":{"content-type":"application/json"},"body":"{\"clientId\":\"dev1\"}"}
+{"name":"249-hub","method":"GET","path":"/api/smarthub/preview","headers":{}}
+{"name":"250-modules","method":"GET","path":"/api/modules","headers":{"authorization":"Bearer aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}
+{"name":"251-probe-globals","method":"GET","path":"/api/probe/globals","headers":{"x-test":"2"}}
+{"name":"252-probe-req","method":"GET","path":"/api/probe/req/%D0%B0b?x=1&y[]=2","headers":{"x-test":"2"}}
+{"name":"253-probe-text","method":"GET","path":"/api/probe/text","headers":{"x-test":"2"}}
+{"name":"254-probe-bytes","method":"GET","path":"/api/probe/bytes","headers":{"x-test":"2"}}
+{"name":"255-probe-list","method":"GET","path":"/api/probe/list","headers":{"x-test":"2"}}
+{"name":"256-probe-end","method":"GET","path":"/api/probe/end","headers":{"x-test":"2"}}
+{"name":"257-probe-throw","method":"GET","path":"/api/probe/throw","headers":{"x-test":"2"}}
+{"name":"258-probe-later","method":"GET","path":"/api/probe/later","headers":{"x-test":"2"}}
+{"name":"259-probe-tmdb","method":"GET","path":"/api/probe/tmdb","headers":{"x-test":"2"}}
+{"name":"260-probe-net","method":"GET","path":"/api/probe/net","headers":{"x-test":"2"}}
+{"name":"261-probe-db","method":"GET","path":"/api/probe/db","headers":{"x-test":"2"}}
+{"name":"262-probe-eval","method":"GET","path":"/api/probe/eval","headers":{"x-test":"2"}}
+{"name":"263-probe-user","method":"GET","path":"/api/probe/req/1?clientId=acc_mama","headers":{"authorization":"Bearer bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}
+{"name":"264-probe-body","method":"POST","path":"/api/probe/body","headers":{"content-type":"application/json"},"body":"{\"a\":[1,\"ё\"]}"}
+{"name":"265-probe-wrong-method","method":"DELETE","path":"/api/probe/text","headers":{}}
+{"name":"266-ratings-none","method":"GET","path":"/api/user-ratings","headers":{}}
+{"name":"267-ratings","method":"GET","path":"/api/user-ratings?type=movie&id=11","headers":{}}
+{"name":"268-ratings-anon","method":"POST","path":"/api/user-ratings","headers":{"content-type":"application/json"},"body":"{\"type\":\"movie\",\"id\":11,\"rating\":8}"}
+{"name":"269-ratings-save","method":"POST","path":"/api/user-ratings","headers":{"authorization":"Bearer bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","content-type":"application/json"},"body":"{\"type\":\"movie\",\"id\":11,\"rating\":8}"}
+{"name":"270-ratings-mine","method":"GET","path":"/api/user-ratings?type=movie&id=11","headers":{"authorization":"Bearer bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}
+{"name":"271-ratings-bad","method":"POST","path":"/api/user-ratings","headers":{"authorization":"Bearer bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","content-type":"application/json"},"body":"{\"type\":\"movie\",\"id\":11,\"rating\":99}"}
+{"name":"272-skip-status","method":"GET","path":"/api/skip/status","headers":{}}
+{"name":"273-skip-bad","method":"GET","path":"/api/skip/v2/media","headers":{}}
+{"name":"274-rutube-status","method":"GET","path":"/api/rutube/status","headers":{}}
+{"name":"275-rutube-bad","method":"GET","path":"/api/rutube/proxy?url=https://evil.example/","headers":{}}
+{"name":"276-rutube-offline","method":"GET","path":"/api/rutube/proxy?url=https://rutube.ru/api/x","headers":{}}
+{"name":"277-module-off","method":"POST","path":"/api/modules/probe/disable","headers":{"authorization":"Bearer aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","content-type":"application/json"},"body":"{}"}
+{"name":"278-module-gone","method":"GET","path":"/api/probe/text","headers":{}}
+{"name":"279-module-reload-off","method":"POST","path":"/api/modules/probe/reload","headers":{"authorization":"Bearer aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","content-type":"application/json"},"body":"{}"}
+{"name":"280-module-on","method":"POST","path":"/api/modules/probe/enable","headers":{"authorization":"Bearer aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","content-type":"application/json"},"body":"{}"}
+{"name":"281-module-back","method":"GET","path":"/api/probe/text","headers":{}}
+{"name":"282-module-none","method":"POST","path":"/api/modules/nope/enable","headers":{"authorization":"Bearer aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","content-type":"application/json"},"body":"{}"}
+{"name":"283-module-bad-name","method":"POST","path":"/api/modules/install","headers":{"authorization":"Bearer aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","content-type":"application/json"},"body":"{\"name\":\"../x\",\"url\":\"https://example.org/x.js\"}"}
+{"name":"284-module-http","method":"POST","path":"/api/modules/install","headers":{"authorization":"Bearer aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","content-type":"application/json"},"body":"{\"name\":\"x\",\"url\":\"http://example.org/x.js\"}"}
+{"name":"285-module-no-url","method":"POST","path":"/api/modules/install","headers":{"authorization":"Bearer aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","content-type":"application/json"},"body":"{\"name\":\"x\"}"}
+{"name":"286-auth-on","method":"POST","path":"/api/admin/settings","headers":{"authorization":"Bearer aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","content-type":"application/json"},"body":"{\"authEnabled\":true,\"allowLan\":false}"}
+{"name":"287-closed-history","method":"GET","path":"/api/history?clientId=dev1","headers":{"x-forwarded-for":"8.8.8.8"}}
+{"name":"288-closed-case","method":"GET","path":"/API/History?clientId=dev1","headers":{"x-forwarded-for":"8.8.8.8"}}
+{"name":"289-closed-slash","method":"GET","path":"//api/history?clientId=dev1","headers":{"x-forwarded-for":"8.8.8.8"}}
+{"name":"290-closed-encoded","method":"GET","path":"/%61pi/history?clientId=dev1","headers":{"x-forwarded-for":"8.8.8.8"}}
+{"name":"291-closed-path0","method":"GET","path":"/api//history?clientId=dev1","headers":{"x-forwarded-for":"8.8.8.8"}}
+{"name":"292-closed-path1","method":"GET","path":"/api/history/?clientId=dev1","headers":{"x-forwarded-for":"8.8.8.8"}}
+{"name":"293-closed-path2","method":"GET","path":"/api/history//?clientId=dev1","headers":{"x-forwarded-for":"8.8.8.8"}}
+{"name":"294-closed-path3","method":"GET","path":"/./api/history?clientId=dev1","headers":{"x-forwarded-for":"8.8.8.8"}}
+{"name":"295-closed-path4","method":"GET","path":"/api/./history?clientId=dev1","headers":{"x-forwarded-for":"8.8.8.8"}}
+{"name":"296-closed-path5","method":"GET","path":"/x/../api/history?clientId=dev1","headers":{"x-forwarded-for":"8.8.8.8"}}
+{"name":"297-closed-path6","method":"GET","path":"/api;x/history?clientId=dev1","headers":{"x-forwarded-for":"8.8.8.8"}}
+{"name":"298-closed-path7","method":"GET","path":"/api%2fhistory?clientId=dev1","headers":{"x-forwarded-for":"8.8.8.8"}}
+{"name":"299-closed-path8","method":"GET","path":"/api/history%2f?clientId=dev1","headers":{"x-forwarded-for":"8.8.8.8"}}
+{"name":"300-closed-path9","method":"GET","path":"/api/%68istory?clientId=dev1","headers":{"x-forwarded-for":"8.8.8.8"}}
+{"name":"301-closed-path10","method":"GET","path":"/API/ACCOUNT/../history?clientId=dev1","headers":{"x-forwarded-for":"8.8.8.8"}}
+{"name":"302-closed-path11","method":"GET","path":"/api/history%00?clientId=dev1","headers":{"x-forwarded-for":"8.8.8.8"}}
+{"name":"303-closed-path12","method":"GET","path":"/Api/Studios?clientId=dev1","headers":{"x-forwarded-for":"8.8.8.8"}}
+{"name":"304-closed-path13","method":"GET","path":"/STATUS/?clientId=dev1","headers":{"x-forwarded-for":"8.8.8.8"}}
+{"name":"305-closed-path14","method":"GET","path":"/Hls/x.m3u8?clientId=dev1","headers":{"x-forwarded-for":"8.8.8.8"}}
+{"name":"306-closed-path15","method":"GET","path":"/video-info/?clientId=dev1","headers":{"x-forwarded-for":"8.8.8.8"}}
+{"name":"307-closed-status","method":"GET","path":"/status","headers":{"x-forwarded-for":"8.8.8.8"}}
+{"name":"308-closed-page","method":"GET","path":"/?local=1","headers":{"x-forwarded-for":"8.8.8.8"}}
+{"name":"309-closed-version","method":"GET","path":"/api/version","headers":{"x-forwarded-for":"8.8.8.8"}}
+{"name":"310-open-user","method":"GET","path":"/api/history?clientId=acc_mama","headers":{"x-forwarded-for":"8.8.8.8","authorization":"Bearer bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}
+{"name":"311-open-self","method":"GET","path":"/api/history?clientId=dev1","headers":{}}
+{"name":"312-closed-module","method":"GET","path":"/api/probe/text","headers":{"x-forwarded-for":"8.8.8.8"}}
+{"name":"313-closed-potate","method":"GET","path":"/potate","headers":{"x-forwarded-for":"8.8.8.8"}}

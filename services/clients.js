@@ -1,10 +1,20 @@
 const crypto = require('crypto');
 const { isValidKey } = require('../lib/validation.js');
+const { clientAddress } = require('../lib/net-address.js');
 
 const LAST_SEEN_TOUCH_MS = 10 * 60 * 1000;
+const KEY_ID_SECRET = 'client_id_secret';
 
 function createClientsService(ctx) {
     const { clientsRegistry, dirtyClients, repos } = ctx;
+
+    // Секрет для clientId, который сервер вычисляет сам: без него id можно
+    // было посчитать, зная IP, браузер и язык
+    let idSecret = repos.meta.get(KEY_ID_SECRET);
+    if (!idSecret) {
+        idSecret = crypto.randomBytes(32).toString('hex');
+        repos.meta.set(KEY_ID_SECRET, idSecret);
+    }
 
     function getClientFromCache(clientId) {
         if (!isValidKey(clientId)) return null;
@@ -73,13 +83,15 @@ function createClientsService(ctx) {
         }
 
         const userAgent = req.headers['user-agent'] || 'unknown';
-        let ip = req.headers['x-forwarded-for'] || req.ip || req.connection.remoteAddress || 'unknown';
-        if (ip.includes(',')) ip = ip.split(',')[0].trim();
-        ip = ip.replace(/^::ffff:/, '');
+        const ip = clientAddress(req).ip || 'unknown';
         const acceptLanguage = req.headers['accept-language'] || 'unknown';
 
         const clientData = `${ip}-${userAgent}-${acceptLanguage}`;
-        const clientId = crypto.createHash('md5').update(clientData).digest('hex');
+        // Уже выданный прежним способом id остаётся за устройством
+        const legacyId = crypto.createHash('md5').update(clientData).digest('hex');
+        const clientId = getClientFromCache(legacyId)
+            ? legacyId
+            : crypto.createHmac('sha256', idSecret).update(clientData).digest('hex').slice(0, 32);
 
         let client = getClientFromCache(clientId);
         if (!client) {

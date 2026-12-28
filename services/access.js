@@ -17,20 +17,22 @@
  * Authorization: Bearer (админка, нативная часть приложений).
  *
  * Про nginx. За обратным прокси все запросы приходят с 127.0.0.1, и считать их
- * «с самого сервера» нельзя. Если непосредственный собеседник — loopback и
- * есть X-Forwarded-For / X-Real-IP, адрес клиента берём оттуда (последний в
- * X-Forwarded-For дописал наш прокси). От чужого, не loopback, собеседника эти
- * заголовки не читаем — их можно подделать.
+ * «с самого сервера» нельзя. Адрес клиента определяет lib/net-address.js:
+ * X-Forwarded-For читаем только от своих прокси и справа налево — остальное
+ * можно подделать. Прокси на внешних адресах (сверх Cloudflare) перечисляют в
+ * админке или в TORRSTREAM_TRUSTED_PROXIES.
  */
 
 const crypto = require('crypto');
-const net = require('net');
+const { clientAddress, setTrustedProxies, isLoopback, isPrivate } = require('../lib/net-address.js');
+const { isTrustedOrigin, isTrustedHost } = require('./guard.js');
 
 const COOKIE = 'ts_auth';
 const COOKIE_MAX_AGE_SEC = 365 * 24 * 60 * 60;
 
 const KEY_ENABLED = 'access_auth_enabled';
 const KEY_ALLOW_LAN = 'access_allow_lan';
+const KEY_PROXIES = 'access_trusted_proxies';
 
 // Пути, закрытые входом (когда он включён). Всё прочее — страница, админка,
 // скрипты, картинки — открыто: без них не открылась бы и страница входа.
@@ -52,54 +54,14 @@ const PUBLIC_API = [
     '/api/smarthub/preview'
 ];
 
-function stripV4Mapped(ip) {
-    return String(ip || '').replace(/^::ffff:/i, '');
-}
-
-function isLoopback(ip) {
-    ip = stripV4Mapped(ip);
-    return ip === '::1' || /^127\./.test(ip);
-}
-
-/** Частные адреса: домашняя сеть, link-local, IPv6 ULA. */
-function isPrivate(ip) {
-    ip = stripV4Mapped(ip);
-    if (net.isIPv4(ip)) {
-        const [a, b] = ip.split('.').map(Number);
-        return a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 169 && b === 254);
-    }
-    if (net.isIPv6(ip)) {
-        const l = ip.toLowerCase();
-        return /^f[cd]/.test(l) || /^fe[89ab]/.test(l);
-    }
-    return false;
-}
-
-/**
- * { ip, proxied } — адрес клиента и пришёл ли запрос через наш обратный
- * прокси (собеседник loopback + заголовки прокси).
- */
-function clientAddress(req) {
-    const peer = stripV4Mapped(req.socket && req.socket.remoteAddress);
-    const xff = req.headers['x-forwarded-for'];
-    const real = req.headers['x-real-ip'];
-    if (isLoopback(peer) && (xff || real)) {
-        let ip = '';
-        if (xff) {
-            const parts = String(xff).split(',').map((p) => p.trim()).filter(Boolean);
-            ip = parts[parts.length - 1] || '';
-        }
-        if (!ip && real) ip = String(real).trim();
-        return { ip: stripV4Mapped(ip), proxied: true };
-    }
-    return { ip: peer, proxied: false };
-}
-
 function parseCookies(header) {
     const out = {};
     String(header || '').split(';').forEach((part) => {
         const i = part.indexOf('=');
-        if (i > 0) out[part.slice(0, i).trim()] = decodeURIComponent(part.slice(i + 1).trim());
+        if (i <= 0) return;
+        const value = part.slice(i + 1).trim();
+        // Битая чужая cookie не должна ронять запрос
+        try { out[part.slice(0, i).trim()] = decodeURIComponent(value); } catch (e) { out[part.slice(0, i).trim()] = value; }
     });
     return out;
 }
@@ -131,15 +93,28 @@ function createAccessService(ctx) {
         }
     }
 
+    // Свои обратные прокси на внешних адресах: без них лимиты попыток считали
+    // бы всех пришедших через такой прокси одним адресом
+    function proxyList() {
+        const text = process.env.TORRSTREAM_TRUSTED_PROXIES || repos.meta.get(KEY_PROXIES) || '';
+        return text.split(/[\s,;]+/).filter(Boolean);
+    }
+    try { setTrustedProxies(proxyList()); } catch (e) { console.warn('⚠️ Доверенные прокси не применены:', e.message); }
+
     function settings() {
         return {
             authEnabled: repos.meta.get(KEY_ENABLED) === '1',
             // По умолчанию домашняя сеть без пароля
-            allowLan: repos.meta.get(KEY_ALLOW_LAN) !== '0'
+            allowLan: repos.meta.get(KEY_ALLOW_LAN) !== '0',
+            trustedProxies: proxyList()
         };
     }
 
-    function setSettings({ authEnabled, allowLan }) {
+    function setSettings({ authEnabled, allowLan, trustedProxies }) {
+        if (Array.isArray(trustedProxies)) {
+            setTrustedProxies(trustedProxies);      // бросает на опечатке — до записи
+            repos.meta.set(KEY_PROXIES, trustedProxies.join(' '));
+        }
         if (typeof authEnabled === 'boolean') repos.meta.set(KEY_ENABLED, authEnabled ? '1' : '0');
         if (typeof allowLan === 'boolean') repos.meta.set(KEY_ALLOW_LAN, allowLan ? '1' : '0');
         const s = settings();
@@ -150,6 +125,7 @@ function createAccessService(ctx) {
     /** Запрос «свой»: с самого сервера напрямую, или из домашней сети (если разрешено). */
     function isLocal(req) {
         const { ip, proxied } = clientAddress(req);
+        if (!isTrustedOrigin(req) || (!proxied && !isTrustedHost(req))) return false;
         if (isLoopback(ip)) return !proxied;
         return settings().allowLan && isPrivate(ip);
     }
@@ -157,7 +133,7 @@ function createAccessService(ctx) {
     /** Запрос с самого сервера напрямую (не через обратный прокси) — без оглядки на allowLan. */
     function isSelf(req) {
         const { ip, proxied } = clientAddress(req);
-        return isLoopback(ip) && !proxied;
+        return isLoopback(ip) && !proxied && isTrustedOrigin(req) && isTrustedHost(req);
     }
 
     /** Сессия запроса (кэш на сам запрос) — { userId, login, dataId, role } или null. */
@@ -172,7 +148,11 @@ function createAccessService(ctx) {
         return !settings().authEnabled || isLocal(req) || !!session(req);
     }
 
+    // Express сравнивает пути без учёта регистра — и здесь так же, иначе
+    // /API/history прошёл бы мимо проверки
     function isProtectedPath(p) {
+        p = String(p).toLowerCase();
+        if (p.length > 1) p = p.replace(/\/+$/, '');
         if (PUBLIC_API.indexOf(p) !== -1) return false;
         return PROTECTED_PREFIXES.some((pre) => p === pre.replace(/\/$/, '') || p.indexOf(pre) === 0);
     }

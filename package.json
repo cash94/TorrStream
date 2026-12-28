@@ -12,14 +12,14 @@
     "build:linux": "@yao-pkg/pkg . --targets node24-linux-x64,node24-linux-arm64,node22-linuxstatic-armv7 --output dist/TorrStream-server-linux",
     "build:macos": "@yao-pkg/pkg . --targets node22-macos-arm64,node22-macos-x64 --output dist/TorrStream-server-macos",
     "clean": "rm -rf dist node_modules package-lock.json",
-    "test": "node server.js --test"
+    "test": "node --test \"test/*.test.js\""
   },
   "dependencies": {
     "adm-zip": "^0.5.17",
     "compression": "^1.8.1",
     "cors": "^2.8.5",
-    "express": "^4.21.0",
-    "zod": "^4.4.3"
+    "express": "^4.22.3",
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "@yao-pkg/pkg": "^6.19.0",
@@ -35,6 +35,9 @@
       "services/*.js",
       "routes/*.js",
       "workers/*.js"
+    ],
+    "assets": [
+      "admin/*"
     ],
     "outputPath": "dist",
     "options": [

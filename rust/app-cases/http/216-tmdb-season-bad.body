@@ -1,0 +1,1 @@
+{"success":false,"error":"Validation error","details":[{"field":"seasonNumber","message":"Invalid input: expected string, received undefined"}]}

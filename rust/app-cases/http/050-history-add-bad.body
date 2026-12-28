@@ -1,0 +1,1 @@
+{"success":false,"error":"Validation error","details":[{"field":"tmdbId","message":"Invalid input"},{"field":"title","message":"Too small: expected string to have >=1 characters"},{"field":"mediaType","message":"Invalid option: expected one of \"movie\"|\"tv\""}]}

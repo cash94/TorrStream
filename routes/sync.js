@@ -4,9 +4,12 @@ const { syncCreateSchema, syncVerifySchema, validate } = require('../lib/validat
 function createSyncRoutes(ctx) {
     const router = Router();
     const sync = ctx.services.sync;
+    // Код — четыре цифры на 5 минут: без лимита его подбирали за миллисекунды
+    const verifyLimit = ctx.services.guard.rateLimit('sync-verify', 10, 10 * 60 * 1000);
+    const createLimit = ctx.services.guard.rateLimit('sync-create', 30, 10 * 60 * 1000);
 
     // POST /api/sync/create
-    router.post('/sync/create', validate(syncCreateSchema, 'body'), (req, res) => {
+    router.post('/sync/create', createLimit, validate(syncCreateSchema, 'body'), (req, res) => {
         const { code, clientId } = req.validated;
         const result = sync.createCode(code, clientId);
         if (result.error === 'exists') {
@@ -24,9 +27,12 @@ function createSyncRoutes(ctx) {
     });
 
     // POST /api/sync/verify
-    router.post('/sync/verify', validate(syncVerifySchema, 'body'), (req, res) => {
+    router.post('/sync/verify', verifyLimit, validate(syncVerifySchema, 'body'), (req, res) => {
         const { code } = req.validated;
         const result = sync.verifyCode(code);
+        if (result.error === 'locked') {
+            return res.status(429).json({ error: 'Слишком много попыток. Создайте новый код позже' });
+        }
         if (result.error === 'not_found') {
             return res.status(404).json({ error: 'Код не найден или истек' });
         }

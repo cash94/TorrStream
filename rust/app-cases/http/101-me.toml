@@ -1,0 +1,19 @@
+[request]
+method = "GET"
+path = "/api/account/me"
+
+[request.headers]
+authorization = "Bearer bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+[response]
+status = 200
+optional_headers = []
+
+[response.headers]
+access-control-allow-credentials = "true"
+access-control-expose-headers = "Content-Length, Content-Range, X-Content-Duration"
+content-type = "application/json; charset=utf-8"
+etag = "[..]"
+set-cookie = "ts_auth=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb; Path=/; Max-Age=31536000; HttpOnly; SameSite=Lax"
+vary = "Origin, Accept-Encoding"
+x-content-type-options = "nosniff"

@@ -1,6 +1,6 @@
 const { Router } = require('express');
 const asyncHandler = require('../lib/async-handler.js');
-const { _internals: { clientAddress } } = require('../services/access.js');
+const { clientAddress } = require('../lib/net-address.js');
 
 /**
  * Карточки Smart Hub Preview для Samsung Tizen (services/smarthub.js — почему так).

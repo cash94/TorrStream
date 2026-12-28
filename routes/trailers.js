@@ -25,6 +25,7 @@ const MISSING_TTL_MS = 24 * 60 * 60 * 1000;
 function createTrailerRoutes(ctx) {
     const router = Router();
     const trailers = ctx.repos.trailers;
+    const writeLimit = ctx.services.guard.rateLimit('trailer-write', 120, 10 * 60 * 1000);
 
     router.get('/trailer/cache', validate(tmdbIdSchema, 'query'), (req, res) => {
         const { id, type } = req.validated;
@@ -34,13 +35,13 @@ function createTrailerRoutes(ctx) {
         res.json({ success: true, cached: true, videoId: entry.videoId, title: entry.title });
     });
 
-    router.post('/trailer/cache', validate(trailerSaveSchema, 'body'), (req, res) => {
+    router.post('/trailer/cache', writeLimit, validate(trailerSaveSchema, 'body'), (req, res) => {
         const { id, type, videoId, title } = req.validated;
         trailers.set(type, id, videoId || null, title || null);
         res.json({ success: true });
     });
 
-    router.delete('/trailer/cache', validate(tmdbIdSchema, 'query'), (req, res) => {
+    router.delete('/trailer/cache', writeLimit, validate(tmdbIdSchema, 'query'), (req, res) => {
         const { id, type } = req.validated;
         trailers.remove(type, id);
         res.json({ success: true });

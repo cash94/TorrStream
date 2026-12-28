@@ -1,0 +1,15 @@
+[request]
+method = "GET"
+path = "/api/tmdb/item?id=14&type=tv"
+
+[response]
+status = 200
+optional_headers = []
+
+[response.headers]
+access-control-allow-credentials = "true"
+access-control-expose-headers = "Content-Length, Content-Range, X-Content-Duration"
+content-type = "application/json; charset=utf-8"
+etag = "[..]"
+vary = "Origin, Accept-Encoding"
+x-content-type-options = "nosniff"

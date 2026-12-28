@@ -1,0 +1,20 @@
+[request]
+method = "GET"
+path = "/api/admin/hls-tracks"
+
+[request.headers]
+authorization = "Bearer bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+[response]
+status = 403
+optional_headers = []
+
+[response.headers]
+access-control-allow-credentials = "true"
+access-control-expose-headers = "Content-Length, Content-Range, X-Content-Duration"
+content-type = "application/json; charset=utf-8"
+etag = "[..]"
+referrer-policy = "no-referrer"
+vary = "Origin, Accept-Encoding"
+x-content-type-options = "nosniff"
+x-frame-options = "DENY"

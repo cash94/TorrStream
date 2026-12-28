@@ -1,0 +1,1 @@
+{"success":false,"error":"Validation error","details":[{"field":"month","message":"Invalid string: must match pattern /^\\d{4}-\\d{2}$/"}]}

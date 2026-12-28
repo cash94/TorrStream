@@ -1,0 +1,1 @@
+{"success":false,"error":"Validation error","details":[{"field":"fileIds.0","message":"Invalid input: expected number, received string"},{"field":"fileIds.1","message":"Invalid input: expected number, received string"}]}

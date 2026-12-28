@@ -1,0 +1,16 @@
+[request]
+method = "GET"
+path = "/api/speedtest/measure-torrserver?url=http://169.254.169.254/"
+
+[response]
+status = 403
+optional_headers = []
+
+[response.headers]
+access-control-allow-credentials = "true"
+access-control-expose-headers = "Content-Length, Content-Range, X-Content-Duration"
+content-encoding = "identity"
+content-type = "application/json; charset=utf-8"
+etag = "[..]"
+vary = "Origin, Accept-Encoding"
+x-content-type-options = "nosniff"

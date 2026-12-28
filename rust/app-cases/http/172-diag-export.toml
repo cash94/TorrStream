@@ -1,0 +1,22 @@
+[request]
+method = "GET"
+path = "/api/admin/diagnostics/export"
+
+[request.headers]
+authorization = "Bearer aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+[response]
+status = 200
+literal = ["body"]
+optional_headers = []
+
+[response.headers]
+access-control-allow-credentials = "true"
+access-control-expose-headers = "Content-Length, Content-Range, X-Content-Duration"
+content-disposition = 'attachment; filename="torrstream-diagnostics-2026-12-28.json"'
+content-type = "application/json; charset=utf-8"
+etag = "[..]"
+referrer-policy = "no-referrer"
+vary = "Origin, Accept-Encoding"
+x-content-type-options = "nosniff"
+x-frame-options = "DENY"
