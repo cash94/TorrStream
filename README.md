@@ -116,6 +116,8 @@ server.js, lib/, middleware/, routes/, services/, workers/
 - LG webOS — [TorrStream-webOS](https://github.com/cash94/TorrStream-webOS);
 - Hisense Vidaa — [TorrStream-Vidaa](https://github.com/cash94/TorrStream-Vidaa).
 
+Сервер в виде приложения для Android-телефона — [TorrStream-AndroidServer](https://github.com/cash94/TorrStream-AndroidServer).
+
 ## Сборка
 
 Нужны Rust и библиотеки FFmpeg 7.1.3 под ту же систему:
@@ -125,8 +127,10 @@ bash rust/libav/build.sh linux-x64 <папка с исходниками FFmpeg>
 cd rust/app && LIBAV_DIR=<та же папка> cargo build --release
 ```
 
-Все системы собирает workflow `Build executables`: тег `v*` создаёт релиз, ручной запуск — только сборки. Версия задаётся в `rust/app/src/config.rs`.
+Все системы собирает workflow `Build executables`. Тег `v*` выпускает версию: сборки уходят в релиз этого репозитория, а архивы для скриптов установки и описание версии — в релиз `#vidaa` репозитория `cash94.github.io`, откуда обновляются установленные серверы. Ручной запуск — только сборки. Версия задаётся в `rust/app/src/config.rs`.
 
-## FFmpeg
+## Лицензия
+
+Код TorrStream — под лицензией [MIT](LICENSE). Лицензии вкомпонованных библиотек собраны в [THIRD-PARTY-LICENSES.txt](THIRD-PARTY-LICENSES.txt), после смены зависимостей его обновляет `tools/third-party.py`.
 
 В сервер вкомпонованы библиотеки [FFmpeg](https://ffmpeg.org) под LGPL 2.1+, без частей GPL. Их исходники лежат в каждом релизе, настройки сборки — в `rust/libav/build.sh`. Собрать сервер с изменённым FFmpeg можно командами выше.

@@ -3,12 +3,20 @@
 #   git tag -a v2.0.1 -m "- что нового, пункт" && git push origin v2.0.1
 #
 # Тег v* — выпуск: восемь сборок с libav внутри, запускаемые на этой машине
-# проверяются запуском, затем всё уходит в релиз этого репозитория. Версия тега
-# должна совпадать с VERSION в rust/app/src/config.rs, «что нового» — текст тега.
+# проверяются запуском. Версия тега должна совпадать с VERSION в
+# rust/app/src/config.rs, «что нового» — строки «- …» из текста тега.
 # Запуск вручную (Run workflow) — только сборка, без выкладки.
 #
-# Релиз #vidaa в cash94.github.io, откуда обновляются установленные серверы,
-# отсюда не меняется.
+# Куда выкладывается:
+#   - релиз этого репозитория: сборки, контрольные суммы, исходники FFmpeg;
+#   - релиз #vidaa в cash94.github.io: архивы для скриптов установки и
+#     TorrStream-version.json, по нему обновляются установленные серверы.
+#     Нужен секрет RELEASE_TOKEN (cash94/cash94.github.io, Contents: Read and write).
+# Архив для TorrStream-AndroidServer готовится в том репозитории
+# (tools/fetch-binaries.py).
+#
+# Машин macOS у GitHub иногда не хватает: выпуск выходит и без этих сборок, а
+# после «Re-run failed jobs» они добавляются в те же релизы.
 name: Build executables
 
 on:
@@ -144,12 +152,14 @@ jobs:
 
   publish:
     needs: build
-    if: github.event_name == 'push'
+    # без macOS выпускаем, без остальных — нет (проверка первым шагом)
+    if: ${{ !cancelled() && github.event_name == 'push' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
     env:
       GH_TOKEN: ${{ github.token }}
+      PAGES_REPO: cash94/cash94.github.io
     steps:
       - uses: actions/checkout@v4
 
@@ -158,17 +168,47 @@ jobs:
           path: dist
           merge-multiple: true
 
-      - name: Выкладка
+      - name: Все ли сборки на месте
+        run: |
+          for f in windows-x64.exe linux-amd64 linux-arm64 linux-armv7 android-arm64 android-armv7; do
+            [ -f "dist/TorrStream-$f" ] || { echo "::error::Нет сборки $f"; exit 1; }
+          done
+          N=$(ls dist/TorrStream-macos-* 2>/dev/null | wc -l)
+          [ "$N" = 2 ] || { echo "::warning::Выпуск без macOS"; rm -f dist/TorrStream-macos-*; }
+
+      - name: Версия и «что нового»
         run: |
           TAG=$GITHUB_REF_NAME
           VERSION=$(sed -n 's/^pub const VERSION: &str = "\(.*\)";/\1/p' rust/app/src/config.rs)
           [ "TorrStream.${TAG#v}" = "$VERSION" ] || { echo "::error::Тег $TAG, а в config.rs $VERSION"; exit 1; }
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
           git fetch --force origin "+refs/tags/$TAG:refs/tags/$TAG"
-          git tag -l --format='%(contents)' "$TAG" > notes.md
+          git tag -l --format='%(contents)' "$TAG" > notes.txt
+          cp notes.txt notes.md
           printf '\nВнутри FFmpeg 7.1.3 (LGPL 2.1+): исходники — в этом релизе, сборка — rust/libav/build.sh.\n' >> notes.md
+
+      - name: Релиз этого репозитория
+        run: |
+          TAG=$GITHUB_REF_NAME; mkdir own; cp dist/TorrStream-* THIRD-PARTY-LICENSES.txt own/
           # LGPL: исходники лежат рядом со сборкой
-          curl -fsSL --retry 3 -o "dist/$FFMPEG.tar.xz" "https://ffmpeg.org/releases/$FFMPEG.tar.xz"
-          echo "$FFMPEG_SHA256  dist/$FFMPEG.tar.xz" | sha256sum -c -
-          chmod +x dist/TorrStream-*
-          (cd dist && sha256sum * > SHA256SUMS); cat dist/SHA256SUMS
-          gh release create "$TAG" --title "TorrStream ${TAG#v}" --notes-file notes.md dist/*
+          curl -fsSL --retry 3 -o "own/$FFMPEG.tar.xz" "https://ffmpeg.org/releases/$FFMPEG.tar.xz"
+          echo "$FFMPEG_SHA256  own/$FFMPEG.tar.xz" | sha256sum -c -
+          (cd own && sha256sum * > SHA256SUMS); cat own/SHA256SUMS
+          gh release view "$TAG" > /dev/null 2>&1 || gh release create "$TAG" --title "TorrStream ${TAG#v}" --notes-file notes.md
+          gh release upload "$TAG" --clobber own/*
+
+      - name: Релиз #vidaa
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_TOKEN }}
+        run: |
+          gh release download '#vidaa' -R "$PAGES_REPO" -p TorrStream-windows.zip -D prev
+          unzip -o prev/TorrStream-windows.zip pssuspend.exe -d dist
+          cp THIRD-PARTY-LICENSES.txt dist/
+          python3 tools/release-manifest.py --dist dist --out release --version "$VERSION" \
+            --notes-file notes.txt --date "$(TZ=Europe/Moscow date +%F)"
+          # Сначала архивы, описание последним: сервер не должен увидеть новую
+          # версию раньше, чем её архивы
+          gh release upload '#vidaa' -R "$PAGES_REPO" --clobber release/*.zip
+          gh release upload '#vidaa' -R "$PAGES_REPO" --clobber release/TorrStream-version.json
+          gh release download '#vidaa' -R "$PAGES_REPO" -p TorrStream-version.json -D check
+          cmp check/TorrStream-version.json release/TorrStream-version.json
