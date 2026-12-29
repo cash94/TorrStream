@@ -10,6 +10,8 @@ const SCHEMA_VERSION: i64 = 9;
 
 pub struct Db {
     conn: Mutex<Connection>,
+    /// Тяжёлые выборки админки: в WAL они не держат тех, кто пишет
+    read: Mutex<Connection>,
     path: std::path::PathBuf,
 }
 
@@ -48,12 +50,17 @@ impl Db {
         }
         let v: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         if v < SCHEMA_VERSION { c.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?; }
-        Ok(Db { conn: Mutex::new(c), path: path.into() })
+        let r = Connection::open(path)?;
+        r.busy_timeout(std::time::Duration::from_secs(5))?;
+        r.execute_batch("PRAGMA query_only = ON")?;
+        crate::devices::register(&r)?;
+        Ok(Db { conn: Mutex::new(c), read: Mutex::new(r), path: path.into() })
     }
 
     pub fn exec(&self, sql: &str, p: &[&dyn ToSql]) -> R<usize> { exec(&self.conn.lock().unwrap(), sql, p) }
     pub fn one(&self, sql: &str, p: &[&dyn ToSql]) -> R<Option<Value>> { one(&self.conn.lock().unwrap(), sql, p) }
     pub fn all(&self, sql: &str, p: &[&dyn ToSql]) -> R<Vec<Value>> { all(&self.conn.lock().unwrap(), sql, p) }
+    pub fn read(&self, sql: &str, p: &[&dyn ToSql]) -> R<Vec<Value>> { all(&self.read.lock().unwrap(), sql, p) }
     pub fn count(&self, sql: &str, p: &[&dyn ToSql]) -> i64 {
         self.conn.lock().unwrap().query_row(sql, p, |r| r.get(0)).unwrap_or(0)
     }

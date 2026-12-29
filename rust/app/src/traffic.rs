@@ -2,7 +2,7 @@
 use crate::ctx::Ctx;
 use crate::http::{Out, Req, Resp, Router};
 use crate::js::format_bytes;
-use crate::{clients, js, schemas};
+use crate::{clients, devices, js, schemas};
 use http::Method;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -34,7 +34,7 @@ fn by_clients(c: &Arc<Ctx>, q: &Req) -> Out {
     let list: Vec<Value> = rows.iter().map(|r| {
         let d = clients::get(c, r["client_id"].as_str().unwrap_or("")).unwrap_or(Value::Null);
         let or = |k: &str, max| d[k].as_str().filter(|s| !s.is_empty()).map(|s| js::cut(s, max)).unwrap_or_else(|| "unknown".into());
-        json!({ "clientId": r["client_id"], "bytes": r["bytes"], "formatted": format_bytes(r["bytes"].as_f64().unwrap_or(0.0)), "ip": or("ip", 100), "userAgent": or("userAgent", 50), "lastSeen": d["lastSeen"] })
+        json!({ "clientId": r["client_id"], "bytes": r["bytes"], "formatted": format_bytes(r["bytes"].as_f64().unwrap_or(0.0)), "ip": or("ip", 100), "device": devices::name(&or("userAgent", 200)), "userAgent": or("userAgent", 50), "lastSeen": d["lastSeen"] })
     }).collect();
     Ok(Resp::json(json!({ "success": true, "month": m, "totalBytes": total, "totalFormatted": format_bytes(total as f64), "clients": list })))
 }

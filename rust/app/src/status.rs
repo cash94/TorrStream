@@ -91,7 +91,7 @@ pub fn local_ip() -> String {
 }
 
 async fn short(c: Arc<Ctx>, _: Req) -> Out {
-    Ok(Resp::json(json!({ "status": "running", "streamsCount": hls::count(&c), "ffmpeg": "available", "clientsCount": clients::all(&c).len(), "streams": hls::list(&c) })))
+    Ok(Resp::json(json!({ "status": "running", "streamsCount": hls::count(&c), "ffmpeg": "available", "clientsCount": clients::count(&c), "streams": hls::list(&c) })))
 }
 async fn full(c: Arc<Ctx>, _: Req) -> Out {
     let l = load(&c);
@@ -105,15 +105,15 @@ async fn full(c: Arc<Ctx>, _: Req) -> Out {
     let (used, files, limit) = c.store.stats();
     let mb = |b: u64| if b < 10 << 20 { format!("{:.1} MB", b as f64 / 1048576.0) } else { format!("{:.0} MB", b as f64 / 1048576.0) };
     st["hlsRam"] = json!({ "path": "Память: кэш HLS", "size": used, "fileCount": files, "limit": limit, "ingest": limit > 0, "sizeFormatted": format!("{} из {}", mb(used), if limit > 0 { mb(limit) } else { "—".into() }) });
-    let all = clients::all(&c);
     let when = |v: &Value| v.as_i64().map(js::locale).unwrap_or_else(|| "Invalid Date".into());
-    let details: Vec<Value> = all.iter().take(20).map(|(id, d)| json!({ "id": format!("{}...", js::cut(id, 8)), "firstSeen": when(&d["firstSeen"]), "lastSeen": when(&d["lastSeen"]), "hasConfig": js::truthy(&d["torrentServer"]) })).collect();
+    let details: Vec<Value> = c.db.all("SELECT client_id, first_seen, last_seen, torrent_server IS NOT NULL AS configured FROM clients LIMIT 20", &[])?.iter()
+        .map(|d| json!({ "id": format!("{}...", js::cut(d["client_id"].as_str().unwrap_or(""), 8)), "firstSeen": when(&d["first_seen"]), "lastSeen": when(&d["last_seen"]), "hasConfig": d["configured"] == 1 })).collect();
     let now = now_ms();
     Ok(Resp::json(json!({
         "success": true, "timestamp": now, "timestampFormatted": js::locale(now),
         "process": { "pid": std::process::id(), "title": "TorrStream", "cpu": l.cpu, "memory": l.memory, "uptime": l.uptime },
         "system": l.system, "storage": st, "streams": { "count": hls::count(&c), "streams": hls::list(&c) },
-        "clients": { "total": all.len(), "active": 0, "details": details },
+        "clients": { "total": clients::count(&c), "active": 0, "details": details },
         "diagnostics": { "ffmpegAvailable": true, "activeStreamsCount": hls::count(&c), "totalCatalogsLoaded": catalogs::loaded(&c), "totalCatalogsCount": catalogs::SOURCES.len() }
     })))
 }
@@ -124,7 +124,7 @@ fn quick(c: &Arc<Ctx>, _: &Req) -> Out {
         "success": true, "timestamp": now_ms(), "cpu": { "percent": l.cpu["totalPercent"], "userPercent": l.cpu["userPercent"], "systemPercent": 0 },
         "memory": { "process": { "used": l.memory["rssFormatted"], "heapUsed": l.memory["heapUsedFormatted"], "percent": format!("{:.2}", l.rss as f64 / l.total.max(1) as f64 * 100.0) },
             "system": { "total": m["totalFormatted"], "used": m["usedFormatted"], "free": m["freeFormatted"], "percent": m["usagePercent"] } },
-        "uptime": l.uptime["formatted"], "streams": hls::count(c), "clients": clients::all(c).len()
+        "uptime": l.uptime["formatted"], "streams": hls::count(c), "clients": clients::count(c)
     })))
 }
 pub fn routes(r: &mut Router) {

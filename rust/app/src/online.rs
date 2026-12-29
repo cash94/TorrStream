@@ -3,7 +3,7 @@
 use crate::ctx::Ctx;
 use crate::http::{Out, Req, Resp, Router};
 use crate::js::{self, now_ms};
-use crate::access;
+use crate::{access, devices};
 use http::Method;
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
@@ -81,12 +81,17 @@ impl Data {
         t.1 += 1;
         if !denied && d.minute != m { d.minute = m; t.2 += 1; }
     }
+    fn count(&mut self, now: i64) -> usize {
+        self.prune(now);
+        let from = now.div_euclid(MINUTE) - WINDOW;
+        self.devices.values().filter(|d| d.marks.iter().filter(|x| x.m >= from).any(|x| x.requests > x.denied)).count()
+    }
     fn state(&mut self, now: i64) -> Value {
         self.prune(now);
         let (last, clean) = (now.div_euclid(MINUTE), |s: &str| s.chars().filter(|c| !"<>\"'`&".contains(*c)).collect::<String>());
         let mut list: Vec<(i64, i64, i64, Value)> = self.devices.values().map(|d| {
             let (n, x) = d.marks.iter().filter(|x| x.m >= last - WINDOW).fold((0, 0), |a, x| (a.0 + x.requests, a.1 + x.denied));
-            (d.last, n, x, json!({ "clientId": d.id, "login": d.login, "ip": clean(&d.ip), "userAgent": clean(&d.ua), "lastSeen": d.last, "path": clean(&d.path), "requests": n, "denied": x }))
+            (d.last, n, x, json!({ "clientId": d.id, "login": d.login, "ip": clean(&d.ip), "device": devices::name(&d.ua), "userAgent": clean(&d.ua), "lastSeen": d.last, "path": clean(&d.path), "requests": n, "denied": x }))
         }).collect();
         list.sort_by_key(|x| -x.0);
         let line: Vec<Value> = (last - TIMELINE + 1..=last).map(|m| {
@@ -102,6 +107,8 @@ impl Data {
 }
 
 pub fn record(c: &Ctx, s: Seen, status: u16) { c.online.data.lock().unwrap().record(s, status, now_ms()); }
+/// Сколько устройств на связи — то же число, что в state
+pub fn count(c: &Ctx) -> usize { c.online.data.lock().unwrap().count(now_ms()) }
 fn state(c: &Arc<Ctx>, _: &Req) -> Out { Ok(Resp::json(c.online.data.lock().unwrap().state(now_ms()))) }
 pub fn routes(r: &mut Router) { r.on_admin(Method::GET, "/api/admin/online", state); }
 
@@ -119,6 +126,7 @@ mod tests {
         let v = d.state(t);
         assert_eq!((v["online"].as_u64(), v["requests"].as_i64(), v["clients"][0]["denied"].as_i64(), v["clients"][0]["clientId"].as_str()), (Some(1), Some(4), Some(1), Some("a")));
         assert_eq!(v["timeline"][59]["clients"], 1);
+        assert_eq!((d.count(t), d.count(t + 6 * MINUTE)), (1, 0));
         assert_eq!(d.state(t + 6 * MINUTE)["online"], 0);
     }
     #[test]

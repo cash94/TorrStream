@@ -3,7 +3,7 @@ use crate::ctx::Ctx;
 use crate::db::{all, exec};
 use crate::http::{Out, Req, Resp, Router};
 use crate::js::now_ms;
-use crate::clients;
+use crate::{clients, devices};
 use http::Method;
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -31,6 +31,7 @@ pub fn run(c: &Ctx) -> Value {
     let out = match r {
         Ok((tc, mp, ids)) => {
             ids.iter().for_each(|i| clients::forget(c, i));
+            devices::forget(c);
             if tc + mp + ids.len() > 0 { println!("🧹 Очистка старше {DAYS} дней: таймкодов {tc}, дорожек {mp}, клиентов {}", ids.len()); }
             json!({ "at": started, "ok": true, "retentionDays": DAYS, "timecodes": tc, "prefs": mp, "clients": ids.len(), "ms": now_ms() - started })
         }

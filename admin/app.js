@@ -95,47 +95,6 @@
     var m = String(key || '').split('-');
     return ['Январь', 'Февраль', 'Март', 'Апрель', 'Май', 'Июнь', 'Июль', 'Август', 'Сентябрь', 'Октябрь', 'Ноябрь', 'Декабрь'][m[1] - 1] + ' ' + m[0];
   }
-  /** Устройство по строке браузера — «Samsung TV», «Компьютер, Chrome» */
-  function deviceName(ua) {
-    ua = String(ua || '');
-    if (/Tizen|SMART-TV/i.test(ua)) return 'Телевизор Samsung';
-    if (/Web0S|webOS/i.test(ua)) return 'Телевизор LG';
-    if (/VIDAA|Hisense/i.test(ua)) return 'Телевизор VIDAA';
-    if (/AppleTV|tvOS/i.test(ua)) return 'Apple TV';
-    if (/iPhone/i.test(ua)) return 'iPhone';
-    if (/iPad/i.test(ua)) return 'iPad';
-    if (/Android/i.test(ua)) return /TV|AFT|BRAVIA|Build\/.*(BOX|TV)/i.test(ua) ? 'Android TV' : 'Android';
-    if (/Windows/i.test(ua)) return 'Компьютер с Windows';
-    if (/Macintosh/i.test(ua)) return 'Компьютер Mac';
-    if (/Linux|X11/i.test(ua)) return 'Компьютер с Linux';
-    return ua && ua !== 'unknown' ? ua.slice(0, 28) : 'Неизвестное устройство';
-  }
-
-  /** Браузер без версии: после обновления устройство остаётся в своей группе */
-  function browserName(ua) {
-    ua = String(ua || '');
-    var known = [['Edge', /Edg(e|A|iOS)?\//], ['Opera', /OPR\/|Opera/], ['Яндекс Браузер', /YaBrowser/], ['Firefox', /Firefox|FxiOS/], ['Chrome', /Chrom(e|ium)\/|CriOS/], ['Safari', /Safari\//]];
-    for (var i = 0; i < known.length; i++) if (known[i][1].test(ua)) return known[i][0];
-    return '';
-  }
-  /** Одинаковые устройства (тип, браузер, аккаунт) — одной группой, недавние сверху */
-  function groupClients(clients) {
-    var map = {}, list = [];
-    clients.slice().sort(function (a, b) { return (b.lastSeen || 0) - (a.lastSeen || 0); }).forEach(function (c) {
-      var name = deviceName(c.userAgent), browser = deviceKind(name) === 'tv' ? '' : browserName(c.userAgent), key = [c.userId || '', name, browser].join('|');
-      if (!map[key]) list.push(map[key] = { key: key, name: name, browser: browser, userId: c.userId, lastSeen: c.lastSeen, clients: [] });
-      map[key].clients.push(c);
-    });
-    return list;
-  }
-
-  /** Какой силуэт рисовать на обзоре */
-  function deviceKind(name) {
-    if (/Телевизор|TV/.test(name)) return 'tv';
-    if (/iPhone|^Android$/.test(name)) return 'phone';
-    return name === 'iPad' ? 'tablet' : 'pc';
-  }
-
   // ==================== СЕРВЕР ====================
 
   // Вход держится на cookie и на токене в заголовке: сайт, открытый и по http, и
@@ -295,22 +254,6 @@
 
   // ---------- Обзор ----------
 
-  /** Зал: каждое устройство — своим силуэтом, экран горит у тех, кто сейчас на связи */
-  function screens(clients, accounts) {
-    var SHOWN = 12, names = {};
-    accounts.forEach(function (a) { names[a.userId] = a.login; });
-    var seen = clients.filter(function (c) { return c.lastSeen; }), groups = groupClients(seen);
-    if (!seen.length) return h('p', null, 'Откройте на телевизоре адрес сервера, и его экран загорится здесь.');
-    return [h('div', { cls: 'screens' }, groups.slice(0, SHOWN).map(function (g, i) {
-      var age = Date.now() - g.lastSeen, now = age < 600000, many = g.clients.length > 1;
-      var b = h('button', { type: 'button', cls: 'device ' + deviceKind(g.name) + (now ? ' now' : age < 86400000 ? ' day' : '') + (many ? ' many' : ''), onclick: function () { if (many) showGroup(g); else showClient(g.clients[0].id, g.name); } },
-        h('div', { cls: 'set' }, h('i', null, many ? h('b', { title: 'Одинаковых устройств: ' + g.clients.length }, g.clients.length) : null)),
-        h('span', null, g.name + (g.browser ? ', ' + g.browser : '')), h('small', { title: date(g.lastSeen) }, (names[g.userId] ? names[g.userId] + ', ' : '') + (now ? 'на связи' : ago(g.lastSeen))));
-      b.style.setProperty('--n', i);
-      return b;
-    })), h('p', { cls: 'foot' }, h('a', { href: '#devices' }, 'Все устройства: ' + seen.length))];
-  }
-
   // Замеры для графиков живут, пока открыта страница
   var loadLog = [];
   function chart(key, top) {
@@ -324,12 +267,11 @@
 
   function overview(main) {
     return Promise.all([
-      api('/api/status/quick'), api('/api/clients'), api('/api/admin/update').catch(function () { return {}; }),
+      api('/api/status/quick'), api('/api/admin/devices/summary'), api('/api/admin/update').catch(function () { return {}; }),
       api('/api/modules').catch(function () { return { modules: [] }; }), api('/api/catalogs/status'),
-      api('/api/admin/diagnostics/summary?days=7').catch(function () { return { signatures: [] }; }), api('/api/admin/online').catch(function () { return { online: 0 }; })
+      api('/api/admin/diagnostics/summary?days=7').catch(function () { return { signatures: [] }; })
     ]).then(function (r) {
-      var q = r[0], clients = r[1].clients, upd = r[2];
-      var today = clients.filter(function (c) { return Date.now() - c.lastSeen < 86400000; }).length;
+      var q = r[0], seen = r[1], upd = r[2];
       var gauges = h('div', { cls: 'gauges' });
       function gauge(name, value, tail) { return h('div', { cls: 'gauge' }, h('span', null, name), h('b', null, value), tail); }
       function draw(d) {
@@ -353,9 +295,9 @@
 
       fill(main,
         h('section', { cls: 'hall' },
-          h('h1', null, today ? 'За сутки заходили ' + plural(today, 'устройство', 'устройства', 'устройств') : 'За сутки никто не заходил'),
-          h('p', null, h('a', { href: '#online' }, r[6].online ? 'Сейчас онлайн ' + r[6].online : 'Сейчас никого нет'), q.streams ? ', сервер перекодирует ' + plural(q.streams, 'видео', 'видео', 'видео') + '.' : ', видео сервер не перекодирует.'),
-          screens(clients, r[1].accounts || [])), gauges,
+          h('h1', null, seen.day ? 'За сутки заходили ' + plural(seen.day, 'устройство', 'устройства', 'устройств') : 'За сутки никто не заходил'),
+          h('p', null, h('a', { href: '#online' }, seen.online ? 'Сейчас онлайн ' + seen.online : 'Сейчас никого нет'), q.streams ? ', сервер перекодирует ' + plural(q.streams, 'видео', 'видео', 'видео') + '.' : ', видео сервер не перекодирует.'),
+          seen.total ? h('p', { cls: 'foot' }, h('a', { href: '#devices' }, 'Все устройства: ' + seen.total)) : h('p', null, 'Откройте на телевизоре адрес сервера, и он появится здесь.')), gauges,
         block('Требует внимания', null, todo.length ? h('ul', { cls: 'todo' }, todo) : empty('Всё в порядке', 'Сервер обновлён, каталоги и модули загружены, сбоев за неделю не было.')));
     });
   }
@@ -395,8 +337,7 @@
           })),
           h('div', { cls: 'scale' }, h('span', null, 'час назад'), h('span', null, 'больше всего за минуту: ' + top), h('span', null, 'сейчас')));
         fill(body, d.clients.length ? pagedTable(['Устройство', 'Адрес', 'Чем занято', 'Запросов', 'Последний'], d.clients, function (c) {
-          var name = deviceName(c.userAgent), browser = deviceKind(name) === 'tv' ? '' : browserName(c.userAgent), refused = c.requests <= c.denied;
-          name += browser ? ', ' + browser : '';
+          var name = c.device, refused = c.requests <= c.denied;
           return row([c.clientId ? h('button', { type: 'button', cls: 'link', onclick: function () { showClient(c.clientId, name); } }, name) : name, h('div', { cls: 'sub' }, c.login || 'без аккаунта')],
             c.ip || '', h('div', null, refused ? h('span', { cls: 'bad' }, 'Отказано') : doing(c.path), h('div', { cls: 'sub cut path', title: c.path }, c.path)),
             h('div', { cls: 'num' }, c.requests, c.denied && !refused ? h('div', { cls: 'sub' }, 'отказов: ' + c.denied) : null), h('time', { cls: 'num', title: date(c.lastSeen) }, secondsAgo(c.lastSeen)));
@@ -457,81 +398,79 @@
     });
   }
 
-  function showGroup(g) {
-    dialog(g.name + (g.browser ? ', ' + g.browser : ''), function (close) {
-      return [pagedTable(['Адрес', 'Заходило', 'Впервые', 'TorrServer'], g.clients, function (c) {
-        return row(h('button', { type: 'button', cls: 'link', onclick: function () { showClient(c.id, g.name); } }, c.ip || 'адрес неизвестен'), when(c.lastSeen), when(c.firstSeen), c.hasConfig ? 'настроен' : h('span', { cls: 'muted' }, 'не задан'));
-      }), h('div', { cls: 'actions' }, h('button', { type: 'button', onclick: close }, 'Закрыть'))];
-    });
-  }
-
+  /** Список собирает сервер: сюда приходят группы, а сами устройства — страницей, когда группу раскрыли */
   function devices(main) {
-    return api('/api/clients').then(function (d) {
-      var all = d.clients.slice().sort(function (a, b) { return (b.lastSeen || 0) - (a.lastSeen || 0); });
-      var body = h('div'), search = h('input', { type: 'text', cls: 'search', placeholder: 'Адрес, браузер или идентификатор', 'aria-label': 'Найти устройство', oninput: function () { at = 0; draw(); } });
-      function client(c) {
-        var name = deviceName(c.userAgent);
-        return row([h('button', { type: 'button', cls: 'link', onclick: function () { showClient(c.id, name); } }, name), h('div', { cls: 'sub cut', title: c.userAgent }, c.userAgent || '')],
-          c.ip || '', when(c.lastSeen), when(c.firstSeen), c.hasConfig ? 'настроен' : h('span', { cls: 'muted' }, 'не задан'));
-      }
-      var COLS = ['Устройство', 'Адрес', 'Заходило', 'Впервые', 'TorrServer'];
-      // Что раскрыто и где пролистано: { ключ группы: номер страницы }, -1 — свёрнуто
-      var open = {}, at = 0;
-      function redraw(focus) {
-        draw();
-        var el = focus && body.querySelector(focus);
-        if (el) el.focus({ preventScroll: true });
-      }
-      function group(g, n, found) {
-        if (g.clients.length === 1) return [client(g.clients[0])];
-        var ips = {}, set = 0, first = Infinity, page = open[g.key] === undefined ? (found ? 0 : -1) : open[g.key];
-        g.clients.forEach(function (c) { if (c.ip) ips[c.ip] = 1; if (c.hasConfig) set++; first = Math.min(first, c.firstSeen || Infinity); });
-        ips = Object.keys(ips);
-        page = Math.min(page, Math.ceil(g.clients.length / PAGE) - 1);
-        var rows = [row(h('button', { type: 'button', cls: 'fold', 'data-group': n, 'aria-expanded': page >= 0 ? 'true' : 'false', onclick: function () { open[g.key] = page >= 0 ? -1 : 0; redraw('[data-group="' + n + '"]'); } },
-          h('span', { cls: 'count' }, g.clients.length), h('span', null, g.name + (g.browser ? ', ' + g.browser : ''))),
-          ips.length === 1 ? ips[0] : ips.length ? plural(ips.length, 'адрес', 'адреса', 'адресов') : '', when(g.lastSeen), when(first === Infinity ? 0 : first),
-          set ? (set === g.clients.length ? 'настроен' : 'настроен у ' + set) : h('span', { cls: 'muted' }, 'не задан'))];
-        if (page < 0) return rows;
-        g.clients.slice(page * PAGE, (page + 1) * PAGE).forEach(function (c) { var tr = client(c); tr.className = 'inner'; rows.push(tr); });
-        var turn = pager(g.clients.length, page, function (to) { open[g.key] = to; redraw('[data-group="' + n + '"]'); });
-        if (turn) rows.push(h('tr', { cls: 'inner' }, h('td', { colspan: 5 }, turn)));
-        return rows;
-      }
-      /** Весь список записями: заголовок раздела и строки. Страница — срез этого списка */
-      function entries(q) {
-        var match = function (c) { return !q || [c.id, c.ip, c.userAgent, deviceName(c.userAgent)].join(' ').toLowerCase().indexOf(q) !== -1; };
-        var list = [];
-        (d.accounts || []).forEach(function (a) {
-          var own = all.filter(function (c) { return c.userId === a.userId; });
-          if (q && a.login.toLowerCase().indexOf(q) === -1 && !own.some(match)) return;
-          var head = function () {
-            return h('tr', { cls: 'group' }, h('th', { colspan: 5, scope: 'rowgroup' }, a.login + (a.devices.length ? ', устройств: ' + a.devices.length : ', сейчас нигде не выполнен вход'),
-              own[0] ? [' ', h('button', { type: 'button', cls: 'link', onclick: function () { showClient(own[0].id, a.login); } }, 'история и настройки')] : null));
-          };
-          if (!a.devices.length) list.push({ key: a.userId, head: head });
-          a.devices.forEach(function (x) {
-            list.push({ key: a.userId, head: head, rows: function () { return [row([deviceName(x.userAgent), h('div', { cls: 'sub cut', title: x.userAgent }, x.userAgent || '')], '', when(x.lastSeen), when(x.createdAt), '')]; } });
-          });
-        });
-        var free = all.filter(function (c) { return !c.userId && match(c); });
-        groupClients(free).forEach(function (g, n) {
-          list.push({ key: 'free', head: function () { return h('tr', { cls: 'group' }, h('th', { colspan: 5, scope: 'rowgroup' }, 'Без аккаунта: ' + free.length)); }, rows: function () { return group(g, n, !!q); } });
-        });
-        return list;
-      }
-      function draw() {
-        var q = search.value.trim().toLowerCase(), list = entries(q), rows = [], section = null;
-        at = Math.max(0, Math.min(at, Math.ceil(list.length / PAGE) - 1));
-        list.slice(at * PAGE, (at + 1) * PAGE).forEach(function (e) {
-          if (e.key !== section) { rows.push(e.head()); section = e.key; }
-          if (e.rows) rows = rows.concat(e.rows());
-        });
-        fill(body, rows.length ? table(COLS, rows) : empty(q ? 'Ничего не нашлось' : 'Устройств пока нет', q ? 'Измените запрос.' : 'Откройте на телевизоре адрес сервера.'),
-          pager(list.length, at, function (to) { at = to; draw(); window.scrollTo(0, 0); }));
-      }
-      fill(main, header('Устройства', 'Кто пользуется сервером. Устройства с одним аккаунтом делят историю и настройки.', search), body);
-      draw();
+    var COLS = ['Устройство', 'Адрес', 'Заходило', 'Впервые', 'TorrServer'];
+    var free = h('div'), people = h('div'), wait = 0, asked = 0, find = '', place = 0, groups = [], total = 0;
+    var search = h('input', { type: 'text', cls: 'search', placeholder: 'Адрес, браузер или идентификатор', 'aria-label': 'Найти устройство', oninput: function () {
+      clearTimeout(wait);
+      wait = setTimeout(function () { find = search.value.trim(); place = 0; load().catch(function (e) { toast(e.message, true); }); }, 350);
+    } });
+    function query(path, page) { return api(path + (path.indexOf('?') < 0 ? '?' : '&') + 'q=' + encodeURIComponent(find) + '&page=' + (page || 0)); }
+    function ready(c) { return c ? 'настроен' : h('span', { cls: 'muted' }, 'не задан'); }
+    function agent(c) { return h('div', { cls: 'sub cut', title: c.userAgent }, c.userAgent || ''); }
+    function client(c, cls) {
+      var tr = row([h('button', { type: 'button', cls: 'link', onclick: function () { showClient(c.id, c.name); } }, c.name), agent(c)], c.ip || '', when(c.lastSeen), when(c.firstSeen), ready(c.hasConfig));
+      if (cls) tr.className = cls;
+      return tr;
+    }
+    /** Страница группы с сервера; g.page — что сейчас раскрыто, без него группа свёрнута */
+    function turn(g, page) {
+      var my = asked;
+      return query('/api/clients?kind=' + encodeURIComponent(g.kind), page).then(function (d) {
+        if (my !== asked) return;
+        g.page = page;
+        g.clients = d.clients;
+        drawGroups(g);
+      });
+    }
+    function group(g) {
+      if (g.client) return [client(g.client)];
+      var opened = g.page !== undefined;
+      var rows = [row(h('button', { type: 'button', cls: 'fold', 'data-kind': g.kind, 'aria-expanded': opened ? 'true' : 'false', onclick: function () {
+        if (opened) { delete g.page; drawGroups(g); } else turn(g, 0).catch(function (e) { toast(e.message, true); });
+      } }, h('span', { cls: 'count' }, g.count), h('span', null, g.name)),
+        g.ips > 1 ? plural(g.ips, 'адрес', 'адреса', 'адресов') : g.ip || '', when(g.lastSeen), when(g.firstSeen), g.configured && g.configured < g.count ? 'настроен у ' + g.configured : ready(g.configured))];
+      if (!opened) return rows;
+      g.clients.forEach(function (c) { rows.push(client(c, 'inner')); });
+      var pages = pager(g.count, g.page, function (to) { turn(g, to).catch(function (e) { toast(e.message, true); }); });
+      if (pages) rows.push(h('tr', { cls: 'inner' }, h('td', { colspan: 5 }, pages)));
+      return rows;
+    }
+    function drawGroups(focus) {
+      var rows = [h('tr', { cls: 'group' }, h('th', { colspan: 5, scope: 'rowgroup' }, 'Без аккаунта: ' + total))];
+      groups.forEach(function (g) { rows = rows.concat(group(g)); });
+      fill(free, groups.length ? table(COLS, rows) : null);
+      var el = focus && [].filter.call(free.querySelectorAll('.fold'), function (b) { return b.getAttribute('data-kind') === focus.kind; })[0];
+      if (el) el.focus({ preventScroll: true });
+    }
+    function drawPeople(d) {
+      var rows = [];
+      d.accounts.forEach(function (a) {
+        rows.push(h('tr', { cls: 'group' }, h('th', { colspan: 5, scope: 'rowgroup' }, a.login + (a.total ? ', устройств: ' + a.total : ', сейчас нигде не выполнен вход') + (a.total > a.devices.length ? ', показаны последние ' + a.devices.length : ''),
+          a.clientId ? [' ', h('button', { type: 'button', cls: 'link', onclick: function () { showClient(a.clientId, a.login); } }, 'история и настройки')] : null)));
+        a.devices.forEach(function (x) { rows.push(row([x.name, agent(x)], '', when(x.lastSeen), when(x.createdAt), '')); });
+      });
+      fill(people, d.accounts.length ? block('С аккаунтом: ' + d.total, null, table(COLS, rows), pager(d.total, place, function (to) {
+        place = to;
+        query('/api/admin/devices/accounts', to).then(function (x) { drawPeople(x); people.scrollIntoView({ block: 'start' }); }, function (e) { toast(e.message, true); });
+      })) : null);
+    }
+    function load() {
+      var my = ++asked;
+      return Promise.all([query('/api/admin/devices/groups'), query('/api/admin/devices/accounts')]).then(function (r) {
+        // Ответ на прежний запрос, пока печатали дальше
+        if (my !== asked) return;
+        groups = r[0].groups;
+        total = r[0].total;
+        drawGroups();
+        drawPeople(r[1]);
+        if (!groups.length && !r[1].accounts.length) fill(free, empty(find ? 'Ничего не нашлось' : 'Устройств пока нет', find ? 'Измените запрос.' : 'Откройте на телевизоре адрес сервера.'));
+        else if (find && groups.length === 1 && !groups[0].client) return turn(groups[0], 0).then(function () { search.focus(); });
+      });
+    }
+    return load().then(function () {
+      fill(main, header('Устройства', 'Кто пользуется сервером. Устройства с одним аккаунтом делят историю и настройки.', search), free, people);
     });
   }
 
@@ -615,7 +554,7 @@
           var max = t.clients.length ? t.clients[0].bytes : 1;
           fill(body, h('p', { cls: 'total' }, bytes(t.totalBytes)), h('p', null, 'за месяц на ' + plural(t.clients.length, 'устройство', 'устройства', 'устройств')),
             h('div', null, pagedTable(['Устройство', 'Адрес', 'Объём', '', 'Заходило'], t.clients, function (c) {
-              var fillBar = h('i'), name = deviceName(c.userAgent);
+              var fillBar = h('i'), name = c.device;
               fillBar.style.width = Math.max(1, 100 * c.bytes / max) + '%';
               return row(h('button', { type: 'button', cls: 'link', onclick: function () { showClient(c.clientId, name); } }, name), c.ip, h('span', { cls: 'num' }, bytes(c.bytes)), h('div', { cls: 'bar' }, fillBar), when(c.lastSeen));
             })));

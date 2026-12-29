@@ -1,4 +1,4 @@
-//! Устройства: чей это запрос, адрес TorrServer устройства, список для админки.
+//! Устройства: чей это запрос, адрес TorrServer устройства. Списки для админки — в devices.rs.
 use crate::ctx::Ctx;
 use crate::db;
 use crate::http::{Fail, Out, Req, Resp, Router};
@@ -67,6 +67,7 @@ pub fn flush(c: &Ctx) {
         if let Some(d) = d { if let Err(e) = upsert(c, &id, &d) { eprintln!("[clients] {id}: {e}"); } }
     }
 }
+pub fn count(c: &Ctx) -> i64 { c.db.count("SELECT COUNT(*) FROM clients", &[]) }
 pub fn all(c: &Ctx) -> Vec<(String, Value)> {
     let known = c.clients.known.lock().unwrap().clone();
     let mut seen = HashSet::new();
@@ -111,11 +112,6 @@ pub fn client_id(c: &Ctx, q: &Req) -> Result<String, Fail> {
     Ok(id)
 }
 
-/// Для старой админки, которая подставляет эти строки в разметку
-fn plain(v: &Value) -> Value {
-    match v.as_str() { Some(s) => json!(s.chars().filter(|c| !"<>\"'`&".contains(*c)).collect::<String>()), None => v.clone() }
-}
-
 fn get_config(c: &Arc<Ctx>, q: &Req) -> Out {
     let v = q.valid_query(&schemas::client_id())?;
     // Снаружи новому устройству — случайный id: он и есть ключ к его данным
@@ -155,28 +151,7 @@ fn set_config(c: &Arc<Ctx>, q: &Req) -> Out {
     Ok(Resp::json(out))
 }
 
-fn list(c: &Arc<Ctx>, _: &Req) -> Out {
-    let users = c.db.all("SELECT user_id, login, role, data_id, last_login FROM users", &[])?;
-    let owner: HashMap<&str, &Value> = users.iter().map(|u| (u["data_id"].as_str().unwrap_or(""), &u["user_id"])).collect();
-    let clients: Vec<Value> = all(c).into_iter().map(|(id, d)| {
-        let mut o = json!({ "id": id, "firstSeen": d["firstSeen"], "lastSeen": d["lastSeen"] });
-        if let Some(ua) = d["userAgent"].as_str() { o["userAgent"] = plain(&json!(js::cut(ua, 200))); }
-        if d.get("ip").is_some() { o["ip"] = plain(&d["ip"]); }
-        o["hasConfig"] = json!(js::truthy(&d["torrentServer"]));
-        o["userId"] = owner.get(id.as_str()).map(|v| (*v).clone()).unwrap_or(Value::Null);
-        o
-    }).collect();
-    let sessions = c.db.all("SELECT user_id, created_at, last_seen, user_agent FROM sessions ORDER BY last_seen DESC", &[])?;
-    let accounts: Vec<Value> = users.iter().map(|u| json!({
-        "userId": u["user_id"], "login": u["login"], "role": u["role"], "lastLogin": u["last_login"],
-        "devices": sessions.iter().filter(|s| s["user_id"] == u["user_id"])
-            .map(|s| json!({ "userAgent": plain(&s["user_agent"]), "createdAt": s["created_at"], "lastSeen": s["last_seen"] })).collect::<Vec<_>>()
-    })).collect();
-    Ok(Resp::json(json!({ "total": clients.len(), "clients": clients, "accounts": accounts })))
-}
-
 pub fn routes(r: &mut Router) {
     r.on(Method::GET, "/api/client/config", get_config);
     r.on(Method::POST, "/api/client/config", set_config);
-    r.on_admin(Method::GET, "/api/clients", list);
 }
