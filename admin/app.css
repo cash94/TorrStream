@@ -146,7 +146,7 @@ td .sub { color: var(--muted); font-size: .8667rem; font-weight: 400; }
 .pairs dd { overflow-wrap: anywhere; font-weight: 500; }
 .block > .pairs { background: var(--surface); border-radius: 18px; box-shadow: var(--lift); padding: 22px; }
 
-/* Зал: устройства, светящиеся экранами */
+/* Зал */
 .hall { position: relative; isolation: isolate; overflow: hidden; border-radius: 28px; background: var(--hall); color: var(--hall-ink); padding: clamp(24px, 3.4vw, 44px); }
 .hall::before { content: ""; position: absolute; z-index: -1; inset: 0; background:
   radial-gradient(60% 90% at 88% -18%, rgba(248, 189, 108, .34), transparent 70%),
@@ -155,34 +155,54 @@ td .sub { color: var(--muted); font-size: .8667rem; font-weight: 400; }
 .hall h1 { font-size: clamp(1.8rem, 3.6vw, 2.75rem); letter-spacing: -.04em; max-width: 18ch; }
 .hall > p, .hall .lead { color: var(--hall-muted); margin-top: 12px; max-width: 58ch; }
 .hall .hint, .hall .muted { color: var(--hall-muted); }
-.screens { display: grid; grid-template-columns: repeat(auto-fill, minmax(118px, 1fr)); gap: 30px 16px; margin-top: 40px; }
-.device { display: grid; justify-items: center; align-content: start; gap: 0; min-height: 0; padding: 10px 4px; border-radius: 16px; background: none; color: inherit; white-space: normal; text-align: center; }
-.device:hover:not(:disabled) { background: rgba(255, 255, 255, .06); }
-.device .set { height: 74px; display: grid; justify-items: center; align-content: end; }
-.device i { display: block; width: 100px; height: 58px; border-radius: 7px; background: #174147; box-shadow: inset 0 0 0 2px rgba(255, 255, 255, .1); }
-.device .set::after { content: ""; width: 34px; height: 3px; margin-top: 7px; border-radius: 2px; background: rgba(255, 255, 255, .2); }
-.device.pc i { width: 82px; height: 52px; }
-.device.pc .set::after { width: 104px; height: 4px; margin-top: 3px; }
-.device.phone i { width: 36px; height: 70px; border-radius: 9px; }
-.device.tablet i { width: 84px; height: 62px; border-radius: 9px; }
-.device.phone .set::after, .device.tablet .set::after { display: none; }
-.device.day i { background: linear-gradient(165deg, #3c8184, #1f5359); }
-.device.now i { background: radial-gradient(130% 130% at 28% 0%, #fff0d2, #f8bd6c 38%, #d9812f 88%); box-shadow: 0 0 0 1px rgba(255, 226, 176, .5), 0 10px 44px 2px rgba(242, 171, 78, .5); animation: lamp .9s var(--ease) backwards; animation-delay: calc(var(--n, 0) * 70ms + 120ms); }
-@keyframes lamp { from { opacity: .15; box-shadow: none; } }
-.device span { margin-top: 14px; font-weight: 500; font-size: .9rem; line-height: 1.3; }
-.device small { margin-top: 3px; font-size: .8333rem; font-weight: 400; color: var(--hall-muted); }
-.device.now small { color: var(--brass-hi); }
-.device .set { position: relative; }
-.device i { position: relative; }
-.device i b { position: absolute; inset: 0; display: grid; place-items: center; font-style: normal; font-weight: 600; font-size: 1.15rem; letter-spacing: -.02em; font-variant-numeric: tabular-nums; }
-.device.now i b { color: var(--on-brass); }
 .hall a { color: var(--hall-ink); text-underline-offset: 4px; text-decoration-color: rgba(255, 255, 255, .35); }
 .hall .foot { margin-top: 26px; }
-.hall button:not(.device):not(.primary) { background: rgba(255, 255, 255, .11); color: var(--hall-ink); }
-.hall button:not(.device):not(.primary):hover:not(:disabled) { background: rgba(255, 255, 255, .18); }
+.hall button:not(.primary) { background: rgba(255, 255, 255, .11); color: var(--hall-ink); }
+.hall button:not(.primary):hover:not(:disabled) { background: rgba(255, 255, 255, .18); }
 .hall .error { color: #ffb3a6; margin-top: 12px; }
 .hall ul { margin: 18px 0 0; padding-left: 20px; display: grid; gap: 6px; max-width: 68ch; }
 .hall .tools { margin-top: 26px; }
+
+/* Диаграмма «Обзора»: ширину меряем по ней самой, а не по экрану */
+.hall .seg { display: inline-flex; gap: 3px; margin-top: 30px; padding: 4px; border-radius: 14px; background: rgba(255, 255, 255, .08); }
+.hall .seg button { min-height: 36px; background: none; color: var(--hall-muted); }
+.hall .seg button[aria-pressed="true"], .hall .seg button[aria-pressed="true"]:hover:not(:disabled) { background: var(--brass); color: var(--on-brass); }
+.chart { container-type: inline-size; margin-top: 24px; }
+.chart figure { position: relative; }
+.chart .axis span, .col > span { font-size: .8rem; color: var(--hall-muted); font-variant-numeric: tabular-nums; }
+.bars { --name: 206px; padding-bottom: 28px; }
+.bars .line { position: relative; z-index: 1; display: grid; grid-template-columns: var(--name) minmax(0, 1fr); align-items: center; }
+.bars .line > div { display: flex; align-items: center; padding: 7px 64px 7px 0; }
+.bars i { width: calc(var(--w) * 100%); min-width: 2px; height: 18px; border-radius: 0 5px 5px 0; background: #f0a94f; }
+.bars b { margin: 0 -64px 0 10px; font-weight: 550; line-height: 1.3; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.bars .axis { position: absolute; inset: 0 64px 0 var(--name); }
+.bars .axis span { position: absolute; left: calc(var(--x) * 100%); top: 0; bottom: 0; width: 0; display: flex; align-items: flex-end; justify-content: center; white-space: nowrap; border-left: 1px solid rgba(255, 255, 255, .1); }
+.chart .axis span:first-child { border-color: rgba(255, 255, 255, .3); }
+.legend { display: flex; flex-wrap: wrap; gap: 8px 20px; margin-bottom: 20px; color: var(--hall-muted); font-size: .8667rem; }
+.legend i { display: inline-block; width: 11px; height: 11px; margin-right: 8px; border-radius: 3px; background: var(--c); }
+.hours { --left: 48px; height: 290px; padding: 8px 0 26px var(--left); }
+.hours .axis { position: absolute; inset: 8px 0 26px var(--left); }
+.hours .axis span { position: absolute; left: 0; right: 0; bottom: calc(var(--y) * 100%); height: 0; line-height: 0; text-indent: calc(var(--left) * -1); border-top: 1px solid rgba(255, 255, 255, .1); }
+.cols { position: relative; z-index: 1; display: flex; height: 100%; }
+.col { position: relative; flex: 1; padding: 0 clamp(1px, .45cqw, 5px); }
+.col > div { display: flex; flex-direction: column-reverse; align-items: center; height: 100%; }
+.col i { width: 100%; max-width: 24px; height: calc(var(--h) * 100%); border-top: 2px solid transparent; background: var(--c); background-clip: padding-box; }
+.col i:last-child { border-radius: 6px 6px 0 0; }
+.col > span { display: none; position: absolute; top: calc(100% + 7px); left: 50%; transform: translateX(-50%); white-space: nowrap; }
+.col.tick > span { display: block; }
+.line:hover i, .col:hover i { filter: brightness(1.14); }
+.main > .tip { position: fixed; z-index: 30; padding: 11px 14px; border-radius: 12px; background: #061a1d; color: #a5bfbe; box-shadow: 0 0 0 1px rgba(255, 255, 255, .12), 0 14px 34px -10px rgba(0, 0, 0, .7); font-size: .8667rem; pointer-events: none; animation: none; }
+.tip b { display: block; margin-bottom: 4px; color: #f1f6f4; font-weight: 600; }
+.tip strong { margin-right: 7px; color: #f1f6f4; font-variant-numeric: tabular-nums; }
+.tip i { display: inline-block; width: 12px; height: 3px; margin-right: 8px; border-radius: 2px; vertical-align: 4px; background: var(--c); }
+@container (max-width: 600px) {
+  .bars { --name: 0px; }
+  .bars .line { display: block; padding-top: 7px; }
+  .bars .line > div { padding-top: 3px; }
+  .hours { --left: 40px; height: 240px; }
+  .col.far > span { display: none; }
+}
+.fresh-list { display: flex; flex-wrap: wrap; gap: 10px 20px; align-items: center; justify-content: space-between; margin-bottom: 14px; }
 
 /* Час по минутам: высота — сколько устройств обращалось */
 .minutes { display: flex; align-items: flex-end; gap: clamp(1px, .3vw, 4px); height: 120px; margin-top: 36px; }
@@ -260,11 +280,6 @@ summary { cursor: pointer; font-weight: 500; color: var(--brand); }
   .hall { border-radius: 24px; }
   .gate { grid-template-columns: 1fr; align-content: center; gap: 28px; border-radius: 0; }
   .gate .about h1 { margin-top: 24px; }
-  .screens { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 20px 6px; margin-top: 28px; }
-  .device { padding: 8px 0; }
-  .device i { width: 84px; height: 49px; }
-  .device.pc i { width: 70px; height: 44px; }
-  .device.pc .set::after { width: 88px; }
   .tabs { display: grid; grid-template-columns: repeat(5, 1fr); position: fixed; z-index: 20; left: 0; right: 0; bottom: 0; padding: 6px 8px calc(6px + env(safe-area-inset-bottom)); background: color-mix(in srgb, var(--surface) 88%, transparent); backdrop-filter: blur(18px); border-top: 1px solid var(--line); }
   .tabs a, .tabs button { display: grid; justify-items: center; align-content: center; gap: 3px; min-height: 52px; padding: 0; background: none; color: var(--muted); font-size: .75rem; font-weight: 500; text-decoration: none; }
   .tabs .ico { width: 23px; height: 23px; }

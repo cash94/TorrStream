@@ -241,6 +241,16 @@ CREATE TABLE IF NOT EXISTS module_data (
   PRIMARY KEY (module, key)
 );
 
+-- Сколько устройств каждой платформы заходило в час: у самих устройств хранится
+-- только последнее обращение, прошлые часы по нему не восстановить.
+-- hour — номер часа от 1970 года, строки старше двух суток удаляются.
+CREATE TABLE IF NOT EXISTS visits (
+  hour     INTEGER NOT NULL,
+  platform TEXT NOT NULL,
+  devices  INTEGER NOT NULL,
+  PRIMARY KEY (hour, platform)
+);
+
 CREATE INDEX IF NOT EXISTS idx_timecodes_client ON timecodes(client_id);
 CREATE INDEX IF NOT EXISTS idx_prefs_client     ON media_prefs(client_id);
 CREATE INDEX IF NOT EXISTS idx_media_tc_client  ON media_timecodes(client_id);

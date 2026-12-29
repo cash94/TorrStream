@@ -59,8 +59,10 @@
   function plural(n, one, few, many) {
     var a = Math.abs(n) % 100, b = a % 10;
     var w = a > 10 && a < 20 ? many : b === 1 ? one : b > 1 && b < 5 ? few : many;
-    return n + ' ' + w;
+    return num(n) + ' ' + w;
   }
+  /** 38836 → «38 836» */
+  function num(n) { return String(n).replace(/\B(?=(\d{3})+$)/g, '\u00a0'); }
   function bytes(n) {
     if (!n) return '0 Б';
     var u = ['Б', 'КБ', 'МБ', 'ГБ', 'ТБ'], i = Math.min(4, Math.floor(Math.log(n) / Math.log(1024)));
@@ -254,6 +256,73 @@
 
   // ---------- Обзор ----------
 
+  /** Деления оси: от 0 до круглого числа не меньше max */
+  function ticks(max) {
+    var raw = Math.max(1, max) / 4, p = Math.pow(10, Math.floor(Math.log(raw) / Math.LN10)), out = [0];
+    var step = Math.max(1, [1, 2, 2.5, 5, 10].filter(function (m) { return m * p >= raw; })[0] * p);
+    while (out[out.length - 1] < max || out.length < 2) out.push(out.length * step);
+    return out;
+  }
+  function vars(el, list) { Object.keys(list).forEach(function (k) { el.style.setProperty(k, list[k]); }); return el; }
+  /** Подсказка у столбца, по наведению и с клавиатуры. rows: [[название, число, цвет]] */
+  function hint(el, title, rows) {
+    var tip = null;
+    function off() { if (tip) tip.remove(); tip = null; }
+    function on() {
+      off();
+      tip = h('div', { cls: 'tip', 'aria-hidden': 'true' }, h('b', null, title), rows.map(function (r) { return h('div', null, r[2] ? vars(h('i'), { '--c': r[2] }) : null, h('strong', null, num(r[1])), r[0]); }));
+      mainEl.appendChild(tip);
+      var a = el.getBoundingClientRect(), b = tip.getBoundingClientRect();
+      tip.style.left = Math.max(8, Math.min(document.documentElement.clientWidth - b.width - 8, a.left + (a.width - b.width) / 2)) + 'px';
+      tip.style.top = (a.top - b.height > 16 ? a.top - b.height - 8 : a.bottom + 8) + 'px';
+    }
+    el.setAttribute('tabindex', '0');
+    el.setAttribute('role', 'img');
+    el.setAttribute('aria-label', title + ': ' + rows.map(function (r) { return r[0] + ' ' + r[1]; }).join(', '));
+    el.addEventListener('mouseenter', on);
+    el.addEventListener('mouseleave', off);
+    el.addEventListener('focus', on);
+    el.addEventListener('blur', off);
+    return el;
+  }
+  function platformBars(list) {
+    var t = ticks(list[0].day), top = t[t.length - 1];
+    return h('figure', { cls: 'bars', 'aria-label': 'Устройства за сутки по платформам' }, list.map(function (p) {
+      return hint(h('div', { cls: 'line' }, h('span', null, p.name), h('div', null, vars(h('i'), { '--w': p.day / top }), h('b', null, num(p.day)))), p.name, [['за сутки', p.day], ['всего', p.total]]);
+    }), h('div', { cls: 'axis', 'aria-hidden': 'true' }, t.map(function (v) { return vars(h('span', null, num(v)), { '--x': v / top }); })));
+  }
+  // Цвет закреплён за семейством; соседние различимы и при цветовой слепоте
+  var FAMILIES = [['Android', '#d28e05', ['android']], ['Телевизоры', '#00a888', ['samsung', 'lg', 'vidaa', 'appletv']], ['Компьютеры', '#9887ef', ['windows', 'mac', 'linux']],
+    ['iPhone и iPad', '#e24d8b', ['iphone', 'ipad']], ['Остальные', '#84a09f', ['other', 'unknown']]];
+  function hourColumns(hours, since) {
+    var time = function (ts) { return new Date(ts).toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' }); };
+    var cols = hours.map(function (x) {
+      var parts = FAMILIES.map(function (f) { return f[2].reduce(function (n, p) { return n + (x.platforms[p] || 0); }, 0); });
+      return { at: x.at, parts: parts, all: parts.reduce(function (a, b) { return a + b; }, 0) };
+    });
+    var t = ticks(Math.max.apply(null, cols.map(function (c) { return c.all; }))), top = t[t.length - 1];
+    return [h('div', { cls: 'legend' }, FAMILIES.map(function (f) { return h('span', null, vars(h('i'), { '--c': f[1] }), f[0]); })),
+      h('figure', { cls: 'hours', 'aria-label': 'Устройства по часам за сутки' },
+        h('div', { cls: 'axis', 'aria-hidden': 'true' }, t.map(function (v) { return vars(h('span', null, num(v)), { '--y': v / top }); })),
+        h('div', { cls: 'cols' }, cols.map(function (c, n) {
+          return hint(h('div', { cls: 'col' + (n % 3 ? '' : n % 6 ? ' tick far' : ' tick') }, h('div', null, c.parts.map(function (v, i) { return v ? vars(h('i'), { '--h': v / top, '--c': FAMILIES[i][1] }) : null; })), h('span', { 'aria-hidden': 'true' }, time(c.at))),
+            time(c.at) + '–' + time(c.at + 3600000), [['всего', c.all]].concat(FAMILIES.map(function (f, i) { return [f[0], c.parts[i], f[1]]; })));
+        }))),
+      since > hours[0].at || !since ? h('p', { cls: 'hint' }, since ? 'Счёт по часам идёт с ' + date(since) + ', график заполняется первые сутки.' : 'Счёт по часам начнётся в течение минуты.') : null];
+  }
+  var byHours = false;
+  /** Диаграмма «Обзора» с переключателем: по платформам или по часам */
+  function visits(seen) {
+    var box = h('div', { cls: 'chart' }), today = seen.platforms.filter(function (p) { return p.day; });
+    var tabs = [['По платформам', false], ['По часам', true]].map(function (x) { return h('button', { type: 'button', onclick: function () { byHours = x[1]; draw(); } }, x[0]); });
+    function draw() {
+      tabs.forEach(function (b, i) { b.setAttribute('aria-pressed', String(byHours === !!i)); });
+      fill(box, byHours ? hourColumns(seen.hours, seen.hoursSince) : today.length ? platformBars(today) : h('p', { cls: 'hint' }, 'За сутки никто не заходил.'));
+    }
+    draw();
+    return [h('div', { cls: 'seg', role: 'group', 'aria-label': 'Вид диаграммы' }, tabs), box];
+  }
+
   // Замеры для графиков живут, пока открыта страница
   var loadLog = [];
   function chart(key, top) {
@@ -296,8 +365,8 @@
       fill(main,
         h('section', { cls: 'hall' },
           h('h1', null, seen.day ? 'За сутки заходили ' + plural(seen.day, 'устройство', 'устройства', 'устройств') : 'За сутки никто не заходил'),
-          h('p', null, h('a', { href: '#online' }, seen.online ? 'Сейчас онлайн ' + seen.online : 'Сейчас никого нет'), q.streams ? ', сервер перекодирует ' + plural(q.streams, 'видео', 'видео', 'видео') + '.' : ', видео сервер не перекодирует.'),
-          seen.total ? h('p', { cls: 'foot' }, h('a', { href: '#devices' }, 'Все устройства: ' + seen.total)) : h('p', null, 'Откройте на телевизоре адрес сервера, и он появится здесь.')), gauges,
+          h('p', null, h('a', { href: '#online' }, seen.online ? 'Сейчас онлайн ' + num(seen.online) : 'Сейчас никого нет'), q.streams ? ', сервер перекодирует ' + plural(q.streams, 'видео', 'видео', 'видео') + '.' : ', видео сервер не перекодирует.'),
+          seen.total ? [visits(seen), h('p', { cls: 'foot' }, h('a', { href: '#devices' }, 'Все устройства: ' + num(seen.total)))] : h('p', null, 'Откройте на телевизоре адрес сервера, и он появится здесь.')), gauges,
         block('Требует внимания', null, todo.length ? h('ul', { cls: 'todo' }, todo) : empty('Всё в порядке', 'Сервер обновлён, каталоги и модули загружены, сбоев за неделю не было.')));
     });
   }
@@ -315,15 +384,16 @@
     for (var i = 0; i < DOING.length; i++) if (DOING[i][0].test(p)) return DOING[i][1];
     return 'Обращается к серверу';
   }
-  function secondsAgo(ts) {
-    var s = Math.max(0, Math.round((Date.now() - ts) / 1000));
+  function secondsAgo(ts, now) {
+    var s = Math.max(0, Math.round((now - ts) / 1000));
     return s < 5 ? 'сейчас' : s < 60 ? s + ' с назад' : Math.floor(s / 60) + ' мин назад';
   }
 
   function online(main) {
-    var hall = h('section', { cls: 'hall' }), body = h('div', { cls: 'block' }), place = { at: 0 };
-    function load() {
-      return api('/api/admin/online').then(function (d) {
+    var hall = h('section', { cls: 'hall' }), body = h('div', { cls: 'block' });
+    // Сами обновляются только число и график: список под рукой не должен меняться
+    function load(full) {
+      return api('/api/admin/online' + (full ? '' : '?list=0')).then(function (d) {
         var top = d.timeline.reduce(function (n, t) { return Math.max(n, t.clients); }, 1);
         var time = function (ts) { return new Date(ts).toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' }); };
         fill(hall,
@@ -336,17 +406,20 @@
             return bar;
           })),
           h('div', { cls: 'scale' }, h('span', null, 'час назад'), h('span', null, 'больше всего за минуту: ' + top), h('span', null, 'сейчас')));
-        fill(body, d.clients.length ? pagedTable(['Устройство', 'Адрес', 'Чем занято', 'Запросов', 'Последний'], d.clients, function (c) {
+        if (!full) return;
+        var at = Date.now();
+        fill(body, h('div', { cls: 'fresh-list' }, h('span', { cls: 'muted' }, 'Список на ' + new Date(at).toLocaleTimeString('ru-RU')), button('Обновить список', function () { return load(true); })), d.clients.length ? pagedTable(['Устройство', 'Адрес', 'Чем занято', 'Запросов', 'Последний'], d.clients, function (c) {
           var name = c.device, refused = c.requests <= c.denied;
           return row([c.clientId ? h('button', { type: 'button', cls: 'link', onclick: function () { showClient(c.clientId, name); } }, name) : name, h('div', { cls: 'sub' }, c.login || 'без аккаунта')],
             c.ip || '', h('div', null, refused ? h('span', { cls: 'bad' }, 'Отказано') : doing(c.path), h('div', { cls: 'sub cut path', title: c.path }, c.path)),
-            h('div', { cls: 'num' }, c.requests, c.denied && !refused ? h('div', { cls: 'sub' }, 'отказов: ' + c.denied) : null), h('time', { cls: 'num', title: date(c.lastSeen) }, secondsAgo(c.lastSeen)));
-        }, place) : empty('Тишина', 'Как только кто-нибудь откроет приложение, он появится здесь.'));
+            h('div', { cls: 'num' }, c.requests, c.denied && !refused ? h('div', { cls: 'sub' }, 'отказов: ' + c.denied) : null), h('time', { cls: 'num', title: date(c.lastSeen) }, secondsAgo(c.lastSeen, at)));
+        }) : empty('Тишина', 'Как только кто-нибудь откроет приложение, он появится здесь.'));
       });
     }
     fill(main, hall, body);
-    every(5000, function () { if (!document.hidden) load().catch(function () { }); });
-    return load();
+    // Пролистанный график не трогаем: от его высоты зависит место списка на экране
+    every(5000, function () { if (!document.hidden && hall.getBoundingClientRect().bottom > 0) load().catch(function () { }); });
+    return load(true);
   }
 
   // ---------- Потоки ----------
@@ -429,8 +502,8 @@
       var opened = g.page !== undefined;
       var rows = [row(h('button', { type: 'button', cls: 'fold', 'data-kind': g.kind, 'aria-expanded': opened ? 'true' : 'false', onclick: function () {
         if (opened) { delete g.page; drawGroups(g); } else turn(g, 0).catch(function (e) { toast(e.message, true); });
-      } }, h('span', { cls: 'count' }, g.count), h('span', null, g.name)),
-        g.ips > 1 ? plural(g.ips, 'адрес', 'адреса', 'адресов') : g.ip || '', when(g.lastSeen), when(g.firstSeen), g.configured && g.configured < g.count ? 'настроен у ' + g.configured : ready(g.configured))];
+      } }, h('span', { cls: 'count' }, num(g.count)), h('span', null, g.name)),
+        g.ips > 1 ? plural(g.ips, 'адрес', 'адреса', 'адресов') : g.ip || '', when(g.lastSeen), when(g.firstSeen), g.configured && g.configured < g.count ? 'настроен у ' + num(g.configured) : ready(g.configured))];
       if (!opened) return rows;
       g.clients.forEach(function (c) { rows.push(client(c, 'inner')); });
       var pages = pager(g.count, g.page, function (to) { turn(g, to).catch(function (e) { toast(e.message, true); }); });
@@ -438,7 +511,7 @@
       return rows;
     }
     function drawGroups(focus) {
-      var rows = [h('tr', { cls: 'group' }, h('th', { colspan: 5, scope: 'rowgroup' }, 'Без аккаунта: ' + total))];
+      var rows = [h('tr', { cls: 'group' }, h('th', { colspan: 5, scope: 'rowgroup' }, 'Без аккаунта: ' + num(total)))];
       groups.forEach(function (g) { rows = rows.concat(group(g)); });
       fill(free, groups.length ? table(COLS, rows) : null);
       var el = focus && [].filter.call(free.querySelectorAll('.fold'), function (b) { return b.getAttribute('data-kind') === focus.kind; })[0];

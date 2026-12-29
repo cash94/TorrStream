@@ -8,11 +8,13 @@ use crate::js::{self, now_ms};
 use crate::online;
 use http::Method;
 use rusqlite::{functions::FunctionFlags, Connection};
+use std::collections::BTreeMap;
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
 
 const PAGE: i64 = 20;
-const DAY: i64 = 86_400_000;
+const HOUR: i64 = 3_600_000;
+const DAY: i64 = 24 * HOUR;
 /// Группы без поиска одинаковы для всех открытых админок
 const KEEP_MS: i64 = 30_000;
 /// Записи учёток — не устройства: сами устройства видны по входам
@@ -143,9 +145,36 @@ fn accounts(c: &Arc<Ctx>, q: &Req) -> Out {
     }
     Ok(Resp::json(json!({ "success": true, "total": total, "accounts": list })))
 }
+/// Раз в минуту: кто заходил в текущем часе. Устройство, заглянувшее и в
+/// следующий час, из прежнего уже выпало бы, поэтому число только растёт
+pub fn count_hour(c: &Ctx, now: i64) {
+    let hour = now / HOUR;
+    let run = || -> db::R<()> {
+        let rows = c.db.read(&format!("SELECT device_kind(user_agent) AS kind, COUNT(*) AS n FROM clients WHERE last_seen >= ? AND {FREE} GROUP BY 1"), &[&(hour * HOUR)])?;
+        let mut by: BTreeMap<&str, i64> = BTreeMap::new();
+        for r in &rows { *by.entry(r["kind"].as_str().unwrap_or("").split(':').next().unwrap_or("")).or_default() += r["n"].as_i64().unwrap_or(0); }
+        by.remove("server");
+        c.db.tx(|t| {
+            for (p, n) in &by { db::exec(t, "INSERT INTO visits (hour, platform, devices) VALUES (?, ?, ?) ON CONFLICT (hour, platform) DO UPDATE SET devices = MAX(devices, excluded.devices)", &[&hour, p, n])?; }
+            db::exec(t, "DELETE FROM visits WHERE hour < ?", &[&(hour - 48)]).map(|_| ())
+        })
+    };
+    if let Err(e) = run() { eprintln!("[devices] посещения за час: {e}"); }
+}
+/// Последние 24 часа, пустые тоже, и с какого часа ведётся счёт
+fn hours(c: &Ctx, now: i64) -> db::R<(Vec<Value>, Value)> {
+    let last = now / HOUR;
+    let rows = c.db.read("SELECT hour, platform, devices FROM visits WHERE hour > ?", &[&(last - 24)])?;
+    let list = (last - 23..=last).map(|h| {
+        let one: serde_json::Map<String, Value> = rows.iter().filter(|r| r["hour"] == h).map(|r| (r["platform"].as_str().unwrap_or("").to_string(), r["devices"].clone())).collect();
+        json!({ "at": h * HOUR, "platforms": one })
+    }).collect();
+    Ok((list, c.db.read("SELECT MIN(hour) * 3600000 AS at FROM visits", &[])?[0]["at"].clone()))
+}
 /// Готовые суммы для «Обзора». Другие серверы TorrStream зрителями не считаются
 fn summary(c: &Arc<Ctx>, _: &Req) -> Out {
     let g = all_groups(c)?;
+    let (hours, since) = hours(c, now_ms())?;
     let mut list: Vec<(&str, i64, i64)> = vec![];
     for x in &g {
         let p = x["kind"].as_str().unwrap_or("").split(':').next().unwrap_or("");
@@ -156,7 +185,7 @@ fn summary(c: &Arc<Ctx>, _: &Req) -> Out {
     list.sort_by_key(|l| (-l.2, -l.1));
     Ok(Resp::json(json!({
         "success": true, "online": online::count(c), "day": list.iter().map(|l| l.2).sum::<i64>(), "total": list.iter().map(|l| l.1).sum::<i64>(),
-        "platforms": list.iter().map(|l| json!({ "id": l.0, "name": platform_name(l.0), "total": l.1, "day": l.2 })).collect::<Vec<_>>()
+        "platforms": list.iter().map(|l| json!({ "id": l.0, "name": platform_name(l.0), "total": l.1, "day": l.2 })).collect::<Vec<_>>(), "hours": hours, "hoursSince": since
     })))
 }
 

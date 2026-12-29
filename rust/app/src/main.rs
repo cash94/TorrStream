@@ -174,7 +174,7 @@ async fn main() {
     modules::start(c.clone());
     if online() { api_proxy::start(c.clone()); tokio::spawn(studios::start(c.clone())); }
     every(&c, 0, 300, sync::purge);
-    every(&c, 60, 60, |c| { clients::flush(c); smarthub::flush(c); traffic::flush(c); });
+    every(&c, 60, 60, |c| { clients::flush(c); smarthub::flush(c); traffic::flush(c); devices::count_hour(c, js::now_ms()); });
     every(&c, 60, 86_400, |c| { cleanup::run(c); });
     let ts = start_torrserver(&c);
 

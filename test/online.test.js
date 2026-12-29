@@ -27,6 +27,10 @@ test('онлайн: одно устройство — одна строка, а�
     assert.equal(d.refused >= 1, true);
     assert.equal(d.timeline.length, 60);
     assert.equal(d.timeline.reduce((n, x) => n + x.requests, 0), d.requests);
+    if (process.env.TORRSTREAM_BIN) {
+        const light = (await s.rq('GET', '/api/admin/online?list=0', { headers: admin })).json;
+        assert.deepEqual([light.online, light.timeline.length, light.clients], [d.online, 60, undefined], 'число и график без списка');
+    }
     const again = await online();
     assert.equal(again.requests, d.requests, 'запросы админки не считаются');
 });

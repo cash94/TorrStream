@@ -38,6 +38,9 @@ test('устройства: страницы, группы, поиск и сво
     assert.equal(sum.platforms.some((p) => p.id === 'server'), false, 'другой сервер — не зритель');
     assert.equal(sum.day, sum.platforms.reduce((n, p) => n + p.day, 0));
 
+    assert.equal(sum.hours.length, 24, 'пустые часы тоже приходят');
+    assert.equal(sum.hours[23].at, Math.floor(Date.now() / 3600000) * 3600000);
+
     const a = await get('/api/admin/devices/accounts');
     assert.deepEqual([a.total, a.accounts[0].login, a.accounts[0].total], [1, 'boss', 1]);
 });

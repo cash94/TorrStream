@@ -86,7 +86,7 @@ impl Data {
         let from = now.div_euclid(MINUTE) - WINDOW;
         self.devices.values().filter(|d| d.marks.iter().filter(|x| x.m >= from).any(|x| x.requests > x.denied)).count()
     }
-    fn state(&mut self, now: i64) -> Value {
+    fn state(&mut self, now: i64, full: bool) -> Value {
         self.prune(now);
         let (last, clean) = (now.div_euclid(MINUTE), |s: &str| s.chars().filter(|c| !"<>\"'`&".contains(*c)).collect::<String>());
         let mut list: Vec<(i64, i64, i64, Value)> = self.devices.values().map(|d| {
@@ -98,18 +98,21 @@ impl Data {
             let t = self.timeline.iter().find(|t| t.0 == m).copied().unwrap_or((m, 0, 0));
             json!({ "at": m * MINUTE, "clients": t.2, "requests": t.1 })
         }).collect();
-        json!({
+        let mut o = json!({
             "success": true, "windowMinutes": WINDOW,
             "online": list.iter().filter(|x| x.1 > x.2).count(), "refused": list.iter().filter(|x| x.1 <= x.2).count(),
-            "requests": list.iter().map(|x| x.1).sum::<i64>(), "timeline": line, "clients": list.into_iter().map(|x| x.3).collect::<Vec<_>>()
-        })
+            "requests": list.iter().map(|x| x.1).sum::<i64>(), "timeline": line
+        });
+        if full { o["clients"] = list.into_iter().map(|x| x.3).collect(); }
+        o
     }
 }
 
 pub fn record(c: &Ctx, s: Seen, status: u16) { c.online.data.lock().unwrap().record(s, status, now_ms()); }
 /// Сколько устройств на связи — то же число, что в state
 pub fn count(c: &Ctx) -> usize { c.online.data.lock().unwrap().count(now_ms()) }
-fn state(c: &Arc<Ctx>, _: &Req) -> Out { Ok(Resp::json(c.online.data.lock().unwrap().state(now_ms()))) }
+/// list=0 — без списка устройств: им админка обновляет только число и график
+fn state(c: &Arc<Ctx>, q: &Req) -> Out { Ok(Resp::json(c.online.data.lock().unwrap().state(now_ms(), q.q("list") != Some("0")))) }
 pub fn routes(r: &mut Router) { r.on_admin(Method::GET, "/api/admin/online", state); }
 
 #[cfg(test)]
@@ -123,11 +126,11 @@ mod tests {
         d.record(s(Some("a")), 200, t);
         d.record(s(None), 200, t);
         d.record(s(Some("чужой")), 403, t);
-        let v = d.state(t);
+        let v = d.state(t, true);
         assert_eq!((v["online"].as_u64(), v["requests"].as_i64(), v["clients"][0]["denied"].as_i64(), v["clients"][0]["clientId"].as_str()), (Some(1), Some(4), Some(1), Some("a")));
         assert_eq!(v["timeline"][59]["clients"], 1);
         assert_eq!((d.count(t), d.count(t + 6 * MINUTE)), (1, 0));
-        assert_eq!(d.state(t + 6 * MINUTE)["online"], 0);
+        assert_eq!(d.state(t + 6 * MINUTE, true)["online"], 0);
     }
     #[test]
     fn flood() {
