@@ -3,7 +3,7 @@
 use std::{env, path::Path, path::PathBuf};
 
 fn main() {
-    println!("cargo:rerun-if-changed=csrc/av.c");
+    for f in ["csrc/av.c", "csrc/vod.c"] { println!("cargo:rerun-if-changed={f}"); }
     println!("cargo:rerun-if-env-changed=LIBAV_DIR");
     let dir = PathBuf::from(env::var("LIBAV_DIR").expect("LIBAV_DIR: папка с libav под эту цель, см. rust/libav/build.sh"));
     let mut cc = cc::Build::new();

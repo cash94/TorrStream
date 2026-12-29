@@ -189,6 +189,7 @@ async fn route(c: &Arc<Ctx>, mut req: Req) -> Out {
         return Ok(Resp::raw(200, "text/html; charset=utf-8", allow.join(",")).set("allow", &allow.join(",")));
     }
     if let Some(r) = c.store.serve(c, &req).await { return Ok(r); }
+    if let Some(r) = crate::hls::segment(c, &req).await { return r; }
     if let Some(out) = modules::handle(c, &req).await { return out; }
     if method == Method::GET { if let Some(r) = static_file(c, &req, &path).await { return Ok(r); } }
     let mut none = Resp::raw(404, "text/html; charset=utf-8", format!(

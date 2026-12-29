@@ -25,6 +25,15 @@ typedef struct TsHost {
     int (*open)(void *user, const char *name);
     int (*write)(void *user, int id, const uint8_t *buf, int size);
     void (*close)(void *user, int id);
+    // Поток без перезапусков (vod.c): дорожка 0 — видео, 1 + k — звук k
+    void (*grid)(void *user, const int64_t *us, int n, int64_t duration);
+    int (*next)(void *user, int idle, int *audio);     // сегмент, на который прыгать; -1 — дальше, -2 — остановиться
+    int (*begin)(void *user, int track, int seg);      // ноль — такой сегмент уже есть
+    void (*data)(void *user, int track, int seg, const uint8_t *buf, int size);
+    void (*end)(void *user, int track, int seg);
+    void (*head)(void *user, int track, const uint8_t *buf, int size);
+    void (*cue)(void *user, int sub, int64_t start, int64_t end, const uint8_t *text, int size);
+    int (*ended)(void *user, int code);                // 0 — конец ли это файла, 1 — конец обработан, меньше нуля — сбой
 } TsHost;
 
 typedef struct TsJob {
@@ -35,6 +44,12 @@ typedef struct TsJob {
     const int *audio, *audio_copy, *subs;
     const char *const *sub_names;
 } TsJob;
+
+typedef struct TsVod {
+    const char *url, *video_tag;
+    int strict, strip_dovi, nb_audio, nb_subs;
+    const int *audio, *audio_copy, *subs;
+} TsVod;
 
 static _Thread_local char g_error[512];
 const char *ts_error(void) { return g_error; }
@@ -272,6 +287,12 @@ typedef struct Track {
     int64_t frame_pts, frame_dur, delta_dec;
     AVAudioFifo *fifo;
     int64_t head, skew;
+    // vod.c: параметры выхода, текущий сегмент (-1 — ещё не начат) и начало части
+    AVCodecParameters *par;
+    AVRational tb;
+    int id, seg, live, moov, cut, quiet, heard;
+    int64_t piece;
+    AVPacket *hold;
 } Track;
 typedef struct Held { AVPacket *pkt; Track *t; } Held;
 typedef struct Run {
@@ -281,7 +302,16 @@ typedef struct Run {
     int64_t ts_offset, discont, last_ts;
     Held *held; int nb_held;
     AVPacket *pkt, *tmp; AVFrame *frame, *enc_frame;
+    // vod.c: начала сегментов в микросекундах и в единицах индекса, цель прыжка
+    TsHost *h;
+    int64_t *grid, *raw, base;
+    int ng, goal, missed, retry, strict;
+    int64_t shown;
+    uint8_t *heads;
 } Run;
+static int vod_place(Run *r, Track *t, AVPacket *p);
+static int vod_write(Track *t, AVPacket *p);
+static int vod_gap(Run *r, Track *t, int64_t at);
 #define US AV_TIME_BASE_Q
 static int64_t us(int64_t v, AVRational tb) { return av_rescale_q_rnd(v, tb, US, AV_ROUND_NEAR_INF | AV_ROUND_PASS_MINMAX); }
 
@@ -348,6 +378,7 @@ static void fix_input(Run *r, Track *t, AVPacket *p)
 
 static int mux(Run *r, Track *t, AVPacket *p)
 {
+    if (r->h) { int go = vod_place(r, t, p); if (go <= 0) { av_packet_unref(p); return go; } }
     AVRational tb = t->out->time_base;
     if (t->fc == r->hls && !r->ready) {
         // Заголовок ждёт параметров звука от первого раскодированного кадра
@@ -373,6 +404,7 @@ static int mux(Run *r, Track *t, AVPacket *p)
     }
     t->last_mux = p->dts;
     p->stream_index = t->out->index;
+    if (r->h) return vod_write(t, p);
     int ret = av_interleaved_write_frame(t->fc, p);
     if (t->fc != r->hls) avio_flush(t->fc->pb);
     return ret;
@@ -495,6 +527,7 @@ static int audio_frame(Run *r, Track *t, AVFrame *f, AVRational tb)
     t->frame_dur = f->nb_samples;
 
     int64_t at = av_rescale_q(pts, own, t->enc->time_base) - swr_get_delay(t->swr, t->enc->sample_rate);
+    if (r->h && (ret = vod_gap(r, t, at))) return FFMIN(ret, 0);
     int n = av_audio_fifo_size(t->fifo);
     if (!n) { t->head = at; t->skew = 0; } else t->skew = at - t->head - n;
     if ((ret = resample(t, f)) < 0) return ret;
@@ -513,7 +546,10 @@ static int subtitle(Run *r, Track *t, AVPacket *p)
         s.end_display_time -= s.start_display_time;
         s.start_display_time = 0;
         n = avcodec_encode_subtitle(t->enc, o->data, o->size, &s);
-        if (n >= 0) {
+        if (n >= 0 && r->h) {
+            int64_t at = pts - r->base;
+            r->h->cue(r->h->user, t->id, at, at + av_rescale_q(s.end_display_time, (AVRational){ 1, 1000 }, US), o->data, n);
+        } else if (n >= 0) {
             av_shrink_packet(o, n);
             o->time_base = US;
             o->pts = o->dts = pts;
@@ -545,15 +581,22 @@ static AVStream *nth(AVFormatContext *ic, enum AVMediaType type, int n)
     for (int i = 0; i < ic->nb_streams; i++) if (ic->streams[i]->codecpar->codec_type == type && n-- == 0) return ic->streams[i];
     return NULL;
 }
+static int set_track(Track *t, AVFormatContext *fc, int copy);
 static int add_track(Run *r, AVFormatContext *fc, enum AVMediaType type, int n, int copy, Track **out)
 {
     Track *t = &r->t[r->nt];
-    int ret;
     if (!(t->in = nth(r->ic, type, n))) return AVERROR_STREAM_NOT_FOUND;
-    if (!(t->out = avformat_new_stream(fc, NULL))) return AVERROR(ENOMEM);
     r->nt++;
     *out = t;
+    return set_track(t, fc, copy);
+}
+/// Вход t->in известен: декодер или копия параметров, выход — в fc
+static int set_track(Track *t, AVFormatContext *fc, int copy)
+{
+    enum AVMediaType type = t->in->codecpar->codec_type;
+    int ret;
     t->fc = fc;
+    if (!(t->out = avformat_new_stream(fc, NULL))) return AVERROR(ENOMEM);
     t->next_dts = t->last_mux = t->delta_mux = t->frame_pts = t->delta_dec = AV_NOPTS_VALUE;
     t->in->discard = AVDISCARD_DEFAULT;
     if (!copy) {
@@ -712,3 +755,5 @@ end:
     close_input(&r.ic);
     return ret;
 }
+
+#include "vod.c"

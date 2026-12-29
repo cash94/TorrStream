@@ -3,6 +3,7 @@
 use crate::guard;
 use crate::net_address as na;
 use crate::store::Store;
+use crate::vod::{Job as VodJob, Next, Vod};
 use bytes::Bytes;
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::net::IpAddr;
@@ -24,6 +25,20 @@ struct Host {
     open: extern "C" fn(*mut c_void, *const c_char) -> c_int,
     write: extern "C" fn(*mut c_void, c_int, *const u8, c_int) -> c_int,
     close: extern "C" fn(*mut c_void, c_int),
+    grid: extern "C" fn(*mut c_void, *const i64, c_int, i64),
+    next: extern "C" fn(*mut c_void, c_int, *mut c_int) -> c_int,
+    begin: extern "C" fn(*mut c_void, c_int, c_int) -> c_int,
+    data: extern "C" fn(*mut c_void, c_int, c_int, *const u8, c_int),
+    end: extern "C" fn(*mut c_void, c_int, c_int),
+    head: extern "C" fn(*mut c_void, c_int, *const u8, c_int),
+    cue: extern "C" fn(*mut c_void, c_int, i64, i64, *const u8, c_int),
+    ended: extern "C" fn(*mut c_void, c_int) -> c_int,
+}
+#[repr(C)]
+struct VodTask {
+    url: *const c_char, video_tag: *const c_char,
+    strict: c_int, strip_dovi: c_int, nb_audio: c_int, nb_subs: c_int,
+    audio: *const c_int, audio_copy: *const c_int, subs: *const c_int,
 }
 #[repr(C)]
 struct Job {
@@ -40,6 +55,7 @@ extern "C" {
     fn ts_probe(h: *mut Host, url: *const c_char, json: *mut *mut c_char) -> c_int;
     fn ts_free(s: *mut c_char);
     fn ts_hls(h: *mut Host, j: *const Job) -> c_int;
+    fn ts_vod(h: *mut Host, j: *const VodTask) -> c_int;
 }
 fn last_error(code: c_int) -> String {
     let s = unsafe { CStr::from_ptr(ts_error()) }.to_string_lossy().trim().to_string();
@@ -63,14 +79,18 @@ struct Source {
     pos: u64, size: Option<u64>, ranged: bool, opened: bool,
     /// Сбой после всех повторов: дальше спрашивать бесполезно
     failed: Option<String>,
+    /// Поток без перезапусков: прыжок обрывает ожидание сети
+    vod: Option<Arc<Vod>>,
 }
+/// Чтение прервано прыжком — это не сбой
+const LEFT: &str = "Прыжок";
 enum Fault { Fatal(String), Again(String) }
 /// Вперёд ближе этого — дочитываем то же соединение, а не открываем новое
 const SKIP: u64 = 1 << 20;
 
 impl Source {
     fn new(rt: tokio::runtime::Handle, input: Input, stop: CancellationToken) -> Source {
-        Source { rt, input, stop, clients: vec![], body: None, at: 0, chunk: Bytes::new(), pos: 0, size: None, ranged: false, opened: false, failed: None }
+        Source { rt, input, stop, clients: vec![], body: None, at: 0, chunk: Bytes::new(), pos: 0, size: None, ranged: false, opened: false, failed: None, vod: None }
     }
     fn client(&mut self, u: &Url, ips: &[IpAddr]) -> Result<reqwest::Client, Fault> {
         let key = u.origin().ascii_serialization();
@@ -131,21 +151,22 @@ impl Source {
     fn ready(&mut self) -> Result<(), String> {
         if let Some(e) = &self.failed { return Err(e.clone()); }
         let r = self.retry();
-        if let Err(e) = &r { self.failed = Some(e.clone()); }
+        if let Err(e) = &r { if e != LEFT { self.failed = Some(e.clone()); } }
         r
     }
     fn retry(&mut self) -> Result<(), String> {
-        let (rt, stop) = (self.rt.clone(), self.stop.clone());
+        let (rt, stop, vod) = (self.rt.clone(), self.stop.clone(), self.vod.clone());
+        let left = || async { match &vod { Some(v) => while !v.leaving() { v.kick.notified().await }, None => std::future::pending().await } };
         rt.block_on(async {
             let mut tries = 0u32;
             loop {
-                let r = tokio::select! { biased; _ = stop.cancelled() => return Err("Остановлено".into()), r = self.fill() => r };
+                let r = tokio::select! { biased; _ = stop.cancelled() => return Err("Остановлено".into()), _ = left() => return Err(LEFT.into()), r = self.fill() => r };
                 match r {
                     Ok(()) => return Ok(()),
                     Err(Fault::Fatal(e)) => return Err(e),
                     Err(Fault::Again(e)) => { self.body = None; tries += 1; if tries > if self.opened { 5 } else { 2 } { return Err(e); } }
                 }
-                tokio::select! { _ = stop.cancelled() => return Err("Остановлено".into()), _ = tokio::time::sleep(Duration::from_millis(if tries == 1 { 50 } else { 200 << tries.min(4) })) => {} }
+                tokio::select! { _ = stop.cancelled() => return Err("Остановлено".into()), _ = left() => return Err(LEFT.into()), _ = tokio::time::sleep(Duration::from_millis(if tries == 1 { 50 } else { 200 << tries.min(4) })) => {} }
             }
         })
     }
@@ -155,7 +176,7 @@ impl Source {
 
 /// Память на поток, как в браузерном WASM: просмотренное уходит, вперёд — пока
 /// помещается следующий сегмент. TORRSTREAM_STREAM_MB, по умолчанию 100
-static LIMIT: LazyLock<u64> = LazyLock::new(|| crate::config::var("TORRSTREAM_STREAM_MB").and_then(|v| v.parse::<u64>().ok()).unwrap_or(100).max(8) << 20);
+pub static LIMIT: LazyLock<u64> = LazyLock::new(|| crate::config::var("TORRSTREAM_STREAM_MB").and_then(|v| v.parse::<u64>().ok()).unwrap_or(100).max(8) << 20);
 
 /// Общее у потока нарезки и запросов к нему
 #[derive(Default)]
@@ -208,6 +229,7 @@ struct Work {
     files: Vec<Option<(String, Vec<u8>)>>,
     ready: Option<oneshot::Sender<Result<(), String>>>,
     error: String,
+    vod: Option<Arc<Vod>>,
 }
 fn work<'a>(u: *mut c_void) -> &'a mut Work { unsafe { &mut *(u as *mut Work) } }
 
@@ -268,10 +290,45 @@ extern "C" fn close(u: *mut c_void, id: c_int) {
     if let Err(e) = store.write(&format!("{dir}/{name}"), data.into()) { eprintln!("❌ HLS: не удалось сохранить {dir}/{name}: {e}"); }
     if name == if *tracks { "video/index.m3u8" } else { "stream_main.m3u8" } { if let Some(r) = w.ready.take() { let _ = r.send(Ok(())); } }
 }
+// ---------- поток без перезапусков (vod.rs) ----------
+
+fn vod<'a>(u: *mut c_void) -> &'a Arc<Vod> { work(u).vod.as_ref().expect("поток с сеткой") }
+fn bytes<'a>(b: *const u8, n: c_int) -> &'a [u8] { if n <= 0 { &[] } else { unsafe { std::slice::from_raw_parts(b, n as usize) } } }
+extern "C" fn grid(u: *mut c_void, starts: *const i64, n: c_int, duration: i64) {
+    let w = work(u);
+    vod(u).grid(unsafe { std::slice::from_raw_parts(starts, n as usize) }, duration);
+    if let Some(r) = w.ready.take() { let _ = r.send(Ok(())); }
+}
+extern "C" fn next(u: *mut c_void, idle: c_int, audio: *mut c_int) -> c_int {
+    match vod(u).next(idle != 0) {
+        Next::Go => -1,
+        Next::Stop => -2,
+        Next::Jump(seg, a) => { let w = work(u); w.src.failed = None; w.error.clear(); unsafe { *audio = a as c_int }; seg as c_int }
+    }
+}
+extern "C" fn begin(u: *mut c_void, track: c_int, seg: c_int) -> c_int { vod(u).begin(track as usize, seg as i64) as c_int }
+extern "C" fn data(u: *mut c_void, track: c_int, seg: c_int, b: *const u8, n: c_int) { vod(u).data(track as usize, seg as i64, bytes(b, n)) }
+extern "C" fn end(u: *mut c_void, track: c_int, seg: c_int) { vod(u).end(track as usize, seg as i64) }
+extern "C" fn head(u: *mut c_void, track: c_int, b: *const u8, n: c_int) { vod(u).head(track as usize, bytes(b, n)) }
+extern "C" fn cue(u: *mut c_void, sub: c_int, from: i64, to: i64, b: *const u8, n: c_int) { vod(u).cue(sub as usize, from, to, &String::from_utf8_lossy(bytes(b, n))) }
+extern "C" fn ended(u: *mut c_void, code: c_int) -> c_int {
+    let (w, v) = (work(u), vod(u));
+    if code == 0 {
+        if v.leaving() || v.ctl.stop.is_cancelled() { return 0; }
+        let Some(e) = w.src.failed.clone() else { return 1 };
+        eprintln!("❌ HLS: чтение остановилось: {e}");
+        v.stalled(Some(503));
+        return 0;
+    }
+    if code < 0 && !v.leaving() && !v.ctl.stop.is_cancelled() { eprintln!("❌ HLS: {}", if w.error.is_empty() { last_error(code) } else { w.error.clone() }); }
+    const INVALIDDATA: c_int = -1094995529;
+    v.stalled((code < 0).then_some(if code == INVALIDDATA && w.src.failed.is_none() { 404 } else { 503 }));
+    0
+}
 fn host(w: &mut Work) -> Host {
     static INIT: Once = Once::new();
     INIT.call_once(|| unsafe { ts_init() });
-    Host { user: w as *mut Work as *mut c_void, read, seek, size, stopped, wait, open, write, close }
+    Host { user: w as *mut Work as *mut c_void, read, seek, size, stopped, wait, open, write, close, grid, next, begin, data, end, head, cue, ended }
 }
 
 /// Сведения о файле, как у ffprobe -show_format -show_streams
@@ -282,7 +339,7 @@ pub async fn probe(input: Input, limit: Duration) -> Result<serde_json::Value, S
     let c2 = ctl.clone();
     let job = tokio::task::spawn_blocking(move || {
         let url = CString::new(input.url.as_str()).map_err(|e| e.to_string())?;
-        let mut w = Work { src: Source::new(rt, input, c2.stop.clone()), ctl: c2, out: None, files: vec![], ready: None, error: String::new() };
+        let mut w = Work { src: Source::new(rt, input, c2.stop.clone()), ctl: c2, out: None, files: vec![], ready: None, error: String::new(), vod: None };
         let mut h = host(&mut w);
         let mut p: *mut c_char = std::ptr::null_mut();
         let r = unsafe { ts_probe(&mut h, url.as_ptr(), &mut p) };
@@ -317,13 +374,38 @@ pub fn start(j: Hls, store: Arc<Store>, ctl: Arc<Control>) -> std::io::Result<on
             start: j.start, copyts: j.tracks as c_int, strict: j.strict, strip_dovi: j.strip_dovi as c_int, hls_sub: if has_sub { j.subs[0] } else { -1 },
             nb_audio: audio.len() as c_int, nb_subs: subs.len() as c_int, audio: audio.as_ptr(), audio_copy: copy.as_ptr(), subs: subs.as_ptr(), sub_names: name_ptrs.as_ptr(),
         };
-        let mut w = Work { src: Source::new(rt, j.input.clone(), ctl.stop.clone()), ctl: ctl.clone(), out: Some((store, j.dir.clone(), j.tracks)), files: vec![], ready: Some(tx), error: String::new() };
+        let mut w = Work { src: Source::new(rt, j.input.clone(), ctl.stop.clone()), ctl: ctl.clone(), out: Some((store, j.dir.clone(), j.tracks)), files: vec![], ready: Some(tx), error: String::new(), vod: None };
         let mut h = host(&mut w);
         let r = unsafe { ts_hls(&mut h, &job) };
         ctl.done.store(true, Ordering::Relaxed);
         let e = if w.error.is_empty() { last_error(r) } else { w.error.clone() };
         if r < 0 && !ctl.stop.is_cancelled() { eprintln!("❌ HLS [{}]: {e}", j.dir); }
         if let Some(t) = w.ready.take() { let _ = t.send(Err(e)); }
+    })?;
+    Ok(rx)
+}
+
+/// Открыть файл как поток без перезапусков. Канал ответит, когда известна сетка
+/// сегментов; отказ — у файла нет индекса или он не читается
+pub fn start_vod(j: VodJob, v: Arc<Vod>) -> std::io::Result<oneshot::Receiver<Result<(), String>>> {
+    let (tx, rx) = oneshot::channel();
+    let rt = tokio::runtime::Handle::current();
+    std::thread::Builder::new().name("hls".into()).stack_size(4 << 20).spawn(move || {
+        let url = CString::new(j.input.url.as_str()).unwrap_or_default();
+        let tag = j.video_tag.map(|t| CString::new(t).unwrap_or_default());
+        let audio: Vec<c_int> = j.audio.iter().map(|a| a.0).collect();
+        let copy: Vec<c_int> = j.audio.iter().map(|a| a.1 as c_int).collect();
+        let task = VodTask {
+            url: url.as_ptr(), video_tag: tag.as_ref().map_or(std::ptr::null(), |t| t.as_ptr()), strict: j.strict, strip_dovi: j.strip_dovi as c_int,
+            nb_audio: audio.len() as c_int, nb_subs: j.subs.len() as c_int, audio: audio.as_ptr(), audio_copy: copy.as_ptr(), subs: j.subs.as_ptr(),
+        };
+        let mut src = Source::new(rt, j.input.clone(), v.ctl.stop.clone());
+        src.vod = Some(v.clone());
+        let mut w = Work { src, ctl: v.ctl.clone(), out: None, files: vec![], ready: Some(tx), error: String::new(), vod: Some(v.clone()) };
+        let mut h = host(&mut w);
+        let r = unsafe { ts_vod(&mut h, &task) };
+        v.ctl.done.store(true, Ordering::Relaxed);
+        if let Some(t) = w.ready.take() { let _ = t.send(Err(if w.error.is_empty() { last_error(r) } else { w.error.clone() })); }
     })?;
     Ok(rx)
 }

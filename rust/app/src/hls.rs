@@ -4,6 +4,7 @@ use crate::av::{self, Control, Input};
 use crate::ctx::Ctx;
 use crate::http::{Fail, Out, Req, Resp, Router};
 use crate::js::{self, now_ms};
+use crate::vod::{self, Found, Vod};
 use crate::{config, file_info, guard, schemas};
 use http::Method;
 use serde_json::{json, Value};
@@ -30,10 +31,12 @@ struct Stream {
     tracks: Option<Tracks>, audio_track: Value, multi: bool, dv: bool,
     started: i64, seen: AtomicI64, duration: Value, original: Value, offset: f64,
     info: Value, ctl: Arc<Control>,
+    /// Поток без перезапусков; None — прежний, с новым поколением на каждую перемотку
+    vod: Option<Arc<Vod>>,
 }
 #[derive(Clone)]
 struct Tracks { audio: Vec<usize>, subs: Vec<usize>, selected: usize, codecs: Vec<String>, all: Vec<Value> }
-struct Start { url: Input, id: String, at: f64, audio: Option<usize>, multi: bool, duration: Option<f64>, client: String, sub: Option<usize>, dv: bool, generation: u32, tracks: bool }
+struct Start { url: Input, id: String, at: f64, audio: Option<usize>, multi: bool, duration: Option<f64>, client: String, sub: Option<usize>, dv: bool, generation: u32, tracks: bool, vod: bool }
 
 pub fn is_id(s: &str) -> bool { s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()) }
 fn text<'a>(v: &'a Value, k: &str) -> &'a str { v[k].as_str().unwrap_or("") }
@@ -178,8 +181,104 @@ fn drop_later(c: &Arc<Ctx>, dir: String, ms: u64) {
 }
 fn number(v: Option<f64>) -> Value { v.map(js::num).unwrap_or(Value::Null) }
 
+/// Плеер ждёт поток 15 с: если индекс не пришёл за это время, успеть прежним способом
+const OPEN: Duration = Duration::from_secs(8);
+/// Поток без перезапусков: все дорожки сразу, перемотка — просто другой сегмент.
+/// None — файл не подходит (нет индекса ключевых кадров), нужен прежний способ
+async fn whole(c: &Arc<Ctx>, s: &Start, p: &Value) -> Option<Value> {
+    let format = text(&p["format"], "format_name");
+    if !format.contains("matroska") && !format.contains("mp4") { return None; }
+    let dv = dovi(p, s.dv);
+    let v = video(p)?.clone();
+    let t = plan(p, s.audio, s.sub, s.multi, (i64::MAX, i64::MAX));
+    let dir = format!("{}/g{}", s.id, s.generation);
+    let ctl = Arc::new(Control::default());
+    let flow = Vod::new(c.store.clone(), dir.clone(), *av::LIMIT, t.subs.len(), ctl.clone());
+    c.store.open_dir(&dir);
+    let job = vod::Job {
+        input: s.url.clone(), video_tag: dv.tag(lower(&v, "codec_name") == "hevc"), strict: strict(&t.codecs, &dv), strip_dovi: dv.plan == Dovi::Strip,
+        audio: t.audio.iter().zip(&t.codecs).map(|(i, c)| (*i as i32, c != "aac")).collect(), subs: t.subs.iter().map(|i| *i as i32).collect(),
+    };
+    let ready = av::start_vod(job, flow.clone()).ok()?;
+    let ok = matches!(tokio::time::timeout(OPEN, ready).await, Ok(Ok(Ok(()))));
+    let grid = flow.starts();
+    let mut files = vec![("master.m3u8".to_string(), tracks_master(p, &dv, &t)), ("video/index.m3u8".into(), vod::playlist(&grid))];
+    files.extend((0..t.audio.len()).map(|k| (format!("audio{k}/index.m3u8"), vod::playlist(&grid))));
+    if !ok || files.into_iter().any(|(n, b)| c.store.write(&format!("{dir}/{n}"), b.into()).is_err()) {
+        // Убрать сразу: прежний способ займёт эту же папку
+        ctl.halt();
+        let store = c.store.clone();
+        let _ = tokio::task::spawn_blocking(move || store.remove_dir(&dir)).await;
+        return None;
+    }
+    // Первый сегмент начинаем готовить, не дожидаясь плеера
+    flow.go(flow.at(s.at), t.selected);
+    let (lim_a, lim_s) = limits(c);
+    let whole = number(grid.last().copied());
+    let track = json!(t.selected);
+    let out = json!({
+        "success": true, "vod": true, "streamId": s.id, "generation": s.generation, "playlistUrl": format!("/hls/{dir}/master.m3u8"),
+        "mediaPlaylistUrl": format!("/hls/{dir}/video/index.m3u8"), "type": "hls", "duration": whole, "originalDuration": whole, "seekOffset": 0, "startAt": js::num(s.at),
+        "timeShift": vod::SHIFT, "audioTrack": track, "multiChannel": s.multi,
+        "tracks": {
+            "audio": t.audio, "selectedAudio": t.selected, "limits": { "audio": lim_a, "subs": lim_s },
+            "subs": t.subs.iter().map(|i| json!({ "index": i, "url": format!("/hls/{dir}/subs/s{i}.vtt") })).collect::<Vec<_>>(), "backWindowSec": 0
+        }
+    });
+    let now = now_ms();
+    let st = Stream {
+        id: s.id.clone(), input: s.url.clone(), client_id: s.client.clone(), generation: s.generation, video: format!("{dir}/video"), dir,
+        tracks: Some(t), audio_track: track, multi: s.multi, dv: s.dv, started: now, seen: AtomicI64::new(now), duration: whole.clone(), original: whole, offset: 0.0,
+        info: json!({ "width": v["width"], "height": v["height"], "codec": v["codec_name"], "bandwidth": bandwidth(p) }), ctl, vod: Some(flow),
+    };
+    c.hls.active.lock().unwrap().insert(s.id.clone(), Arc::new(st));
+    Some(out)
+}
+/// «Неофициальное» — запись Dolby Vision, «экспериментальное» — звук, которому не место в MP4
+fn strict(codecs: &[String], dv: &Dv) -> i32 {
+    if codecs.iter().any(|c| STRICT_AUDIO.contains(&c.as_str())) { -2 } else if matches!(dv.plan, Dovi::Only | Dovi::Hybrid) { -1 } else { 0 }
+}
+/// GET /hls/<поток>/g<n>/…: то, что в хранилище ещё не лежит
+pub async fn segment(c: &Arc<Ctx>, q: &Req) -> Option<Out> {
+    static R: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"^/hls/([0-9a-f]{32}/g\d+)/(?:(video|audio(\d+))/(?:(init)|seg(\d+))\.mp4|subs/s(\d+)\.vtt)$").unwrap());
+    if !matches!(q.method, Method::GET | Method::HEAD) { return None; }
+    let m = R.captures(&q.path)?;
+    let s = stream(c, root(&m[1])).filter(|s| s.dir == m[1])?;
+    let v = s.vod.clone()?;
+    let n = |i: usize| m.get(i).and_then(|x| x.as_str().parse::<i64>().ok());
+    if let Some(sub) = n(6) {
+        let k = s.tracks.as_ref()?.subs.iter().position(|i| *i as i64 == sub)?;
+        let from = q.q("from").and_then(float).unwrap_or(0.0);
+        return Some(Ok(Resp::raw(200, "text/vtt; charset=utf-8", v.vtt(k, from)?).set("cache-control", "no-cache")));
+    }
+    let track = match n(3) { Some(k) if (k as usize) < s.tracks.as_ref()?.audio.len() => k as usize + 1, Some(_) => return None, None => 0 };
+    let fail = |code: u16| Some(Err(Fail::new(code, if code == 404 { NOT_FOUND } else { "Раздача не отдаёт это место" })));
+    let mp4 = |body: axum::body::Body| Resp::stream(200, body).set("content-type", "video/mp4").set("cache-control", "no-cache");
+    let full = |b: bytes::Bytes| { crate::traffic::add(c, &q.client_id, b.len() as i64); mp4(b.clone().into()).set("content-length", &b.len().to_string()) };
+    if m.get(4).is_some() { return match v.init(track).await { Some(b) => Some(Ok(full(b))), None => fail(503) }; }
+    match v.segment(track, n(5)?).await {
+        Ok(Found::Whole(b)) => Some(Ok(full(b))),
+        Ok(Found::Parts(p)) => {
+            let (c, id) = (c.clone(), q.client_id.clone());
+            let parts = futures_util::stream::unfold(Some(p), move |p| {
+                let (c, id) = (c.clone(), id.clone());
+                async move {
+                    let mut p = p?;
+                    let r = p.next().await?;
+                    if let Ok(b) = &r { crate::traffic::add(&c, &id, b.len() as i64); }
+                    let more = r.is_ok().then_some(p);
+                    Some((r, more))
+                }
+            });
+            Some(Ok(mp4(axum::body::Body::from_stream(parts))))
+        }
+        Err(code) => fail(code),
+    }
+}
+
 async fn create(c: &Arc<Ctx>, s: Start) -> Result<Value, String> {
     let p = file_info::probe(c, &s.url).await.unwrap_or(Value::Null);
+    if s.vod { if let Some(r) = whole(c, &s, &p).await { return Ok(r); } }
     let dv = dovi(&p, s.dv);
     let t = s.tracks.then(|| plan(&p, s.audio, s.sub, s.multi, limits(c)));
     let v = video(&p).cloned().unwrap_or(Value::Null);
@@ -191,8 +290,7 @@ async fn create(c: &Arc<Ctx>, s: Start) -> Result<Value, String> {
     let job = av::Hls {
         input: s.url.clone(), start: at, dir: dir.clone(), tracks: s.tracks,
         video_tag: dv.tag(hevc),
-        // «Неофициальное» — запись Dolby Vision, «экспериментальное» — звук, которому не место в MP4
-        strict: if t.as_ref().is_some_and(|t| t.codecs.iter().any(|c| STRICT_AUDIO.contains(&c.as_str()))) { -2 } else if matches!(dv.plan, Dovi::Only | Dovi::Hybrid) { -1 } else { 0 },
+        strict: strict(t.as_ref().map(|t| &t.codecs[..]).unwrap_or(&[]), &dv),
         strip_dovi: dv.plan == Dovi::Strip,
         audio: match &t { Some(t) => t.audio.iter().zip(&t.codecs).map(|(i, c)| (*i as i32, c != "aac")).collect(), None if silent => vec![], None => vec![(one as i32, copy)] },
         subs: match &t { Some(t) => t.subs.iter().map(|i| *i as i32).collect(), None => s.sub.iter().map(|i| *i as i32).collect() },
@@ -232,12 +330,16 @@ async fn create(c: &Arc<Ctx>, s: Start) -> Result<Value, String> {
     let st = Stream {
         id: s.id.clone(), input: s.url, client_id: s.client, generation: s.generation, video: if s.tracks { format!("{dir}/video") } else { dir.clone() }, dir,
         tracks: t, audio_track: track, multi: s.multi, dv: s.dv, started: now, seen: AtomicI64::new(now), duration: number(left), original: number(s.duration), offset: at,
-        info, ctl,
+        info, ctl, vod: None,
     };
     c.hls.active.lock().unwrap().insert(s.id, Arc::new(st));
     Ok(out)
 }
 
+impl Stream {
+    fn paused(&self) -> bool { match &self.vod { Some(v) => v.paused(), None => self.ctl.paused() } }
+    fn pause(&self, on: bool) { match &self.vod { Some(v) => v.pause(on), None => self.ctl.pause(on) } }
+}
 /// Раз в 10 секунд: забытые потоки и папки, оставшиеся от прошлых запусков
 pub fn start(c: Arc<Ctx>) {
     tokio::spawn(async move {
@@ -261,7 +363,7 @@ pub fn list(c: &Ctx) -> Vec<Value> {
     l.sort_by_key(|s| s.started);
     l.iter().map(|s| json!({
         "id": s.id, "clientId": s.client_id, "uptime": now - s.started, "url": s.input.url.as_str(), "duration": s.duration, "originalDuration": s.original,
-        "seekOffset": js::num(s.offset), "audioTrack": s.audio_track, "clients": 0, "isPaused": s.ctl.paused(), "ffmpegRunning": !s.ctl.done.load(Ordering::Relaxed)
+        "seekOffset": js::num(s.offset), "audioTrack": s.audio_track, "clients": 0, "isPaused": s.paused(), "ffmpegRunning": !s.ctl.done.load(Ordering::Relaxed)
     })).collect()
 }
 
@@ -293,7 +395,7 @@ async fn open(c: Arc<Ctx>, q: Req) -> Out {
     let s = Start {
         url: Input { url, ips }, id: js::random_hex(16), at: ["start", "seek", "t"].iter().find_map(|k| q.q(k).filter(|v| !v.is_empty())).and_then(float).filter(|n| *n >= 0.0).unwrap_or(0.0),
         audio, multi: yes(q.q("multiChannel")), duration: q.q("duration").and_then(float), client: q.client_id.clone(),
-        sub: index(q.q("sub")), dv: yes(q.q("dv")), generation: 0, tracks: yes(q.q("tracks")),
+        sub: index(q.q("sub")), dv: yes(q.q("dv")), generation: 0, tracks: yes(q.q("tracks")), vod: yes(q.q("vod")) && yes(q.q("tracks")),
     };
     let mut r = create(&c, s).await.map_err(|e| Fail::new(500, e))?;
     drop(lock);
@@ -313,15 +415,15 @@ async fn seek(c: Arc<Ctx>, q: Req) -> Out {
     let one = turn.lock().await;
     let r = async {
         let old = stream(&c, &id).ok_or_else(|| NOT_FOUND.to_string())?;
-        old.ctl.pause(true);
+        old.pause(true);
         let s = Start {
             url: old.input.clone(), id: id.clone(), at, audio: index(get("audio").as_deref()).or_else(|| old.audio_track.as_u64().map(|n| n as usize)), multi: old.multi,
             duration: get("duration").as_deref().and_then(float), client: q.client_id.clone(), sub: index(get("sub").as_deref()), dv: yes(get("dv").as_deref()),
-            generation: old.generation + 1, tracks: old.tracks.is_some() || yes(get("tracks").as_deref()),
+            generation: old.generation + 1, tracks: old.tracks.is_some() || yes(get("tracks").as_deref()), vod: false,
         };
         match create(&c, s).await {
             Ok(r) => { old.ctl.halt(); drop_later(&c, old.dir.clone(), 5000); Ok((r, old.multi)) }
-            Err(e) => { old.ctl.pause(false); Err(e) }
+            Err(e) => { old.pause(false); Err(e) }
         }
     }.await;
     drop(one);
@@ -386,6 +488,10 @@ fn clean(c: &Arc<Ctx>, q: &Req) -> Out {
     if !is_id(id) { return Err(Fail::body(400, json!({ "error": "Некорректный streamId" }))); }
     let keep = int(&v["keepFromSegment"]);
     let s = stream(c, id).ok_or_else(|| Fail::body(404, json!({ "error": "Директория потока не найдена" })))?;
+    if let Some(v) = &s.vod {
+        v.played(keep);
+        return Ok(Resp::json(json!({ "success": true, "streamId": id, "keepFromSegment": keep, "deleted": 0, "remaining": 0, "wasPaused": v.paused(), "availableFrom": 0 })));
+    }
     let list = |dir: &str, name: &str| segments(&c.store.text(&format!("{dir}/{name}")));
     let video = list(&s.video, if s.tracks.is_some() { "index.m3u8" } else { "stream_main.m3u8" });
     let (mut n, mut bytes, mut left, mut from) = (0, 0, video.len(), 0.0);
@@ -407,7 +513,7 @@ fn clean(c: &Arc<Ctx>, q: &Req) -> Out {
 fn toggle(c: &Arc<Ctx>, q: &Req, on: bool, done: &str) -> Out {
     let v = q.valid_body(&schemas::stream_pause())?;
     let s = found(c, v["streamId"].as_str().unwrap_or(""))?;
-    s.ctl.pause(on);
+    s.pause(on);
     Ok(Resp::json(json!({ "success": true, "message": done })))
 }
 fn pause(c: &Arc<Ctx>, q: &Req) -> Out { toggle(c, q, true, "Поток приостановлен") }

@@ -38,6 +38,7 @@ mod tmdb;
 mod traffic;
 mod trailers;
 mod updater;
+mod vod;
 mod zod;
 
 use axum::extract::{ConnectInfo, State};
