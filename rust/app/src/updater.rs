@@ -82,7 +82,7 @@ pub async fn check(c: &Arc<Ctx>) {
     let got: Result<Value, String> = async {
         if !crate::online() { return Err("нет сети".into()); }
         let u = format!("{}{}t={}", *MANIFEST, if MANIFEST.contains('?') { "&" } else { "?" }, now_ms());
-        let r = c.web.get(u).header("user-agent", "TorrStream-server").timeout(Duration::from_secs(20)).send().await.map_err(|e| e.without_url().to_string())?;
+        let r = c.web.get(u).timeout(Duration::from_secs(20)).send().await.map_err(|e| e.without_url().to_string())?;
         if !r.status().is_success() { return Err(format!("HTTP {}", r.status().as_u16())); }
         let v: Value = r.json().await.map_err(|_| "ответ не похож на JSON".to_string())?;
         if v["version"].as_str().and_then(version).is_none() { return Err("в описании версии нет номера".into()); }
@@ -118,7 +118,7 @@ async fn replace(c: &Arc<Ctx>, reason: &str) -> Result<(), String> {
 
     let title = format!("Скачиваю {latest}");
     step(c, &title, 0);
-    let r = c.web.get(&url).header("user-agent", "TorrStream-server").timeout(Duration::from_secs(1800)).send().await.map_err(|e| e.without_url().to_string())?;
+    let r = c.web.get(&url).timeout(Duration::from_secs(1800)).send().await.map_err(|e| e.without_url().to_string())?;
     if !r.status().is_success() { return Err(format!("скачивание: HTTP {}", r.status().as_u16())); }
     let total = r.content_length().or(a["zipSize"].as_u64()).unwrap_or(0);
     let (mut zip, mut body) = (vec![], r.bytes_stream());

@@ -96,7 +96,7 @@ impl Source {
         let key = u.origin().ascii_serialization();
         if let Some(c) = self.clients.iter().find(|c| c.0 == key) { return Ok(c.1.clone()); }
         let c = guard::pinned(u, ips).connect_timeout(Duration::from_secs(10)).read_timeout(Duration::from_secs(60)).no_gzip().no_brotli()
-            .user_agent("TorrStream").build().map_err(|e| Fault::Fatal(e.to_string()))?;
+            .build().map_err(|e| Fault::Fatal(e.to_string()))?;
         self.clients.push((key, c.clone()));
         Ok(c)
     }

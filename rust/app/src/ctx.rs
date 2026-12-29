@@ -50,7 +50,7 @@ impl Ctx {
         for d in [&cfg.app_dir, &cfg.cache_dir, &cfg.hls_dir] { std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?; }
         let db = Db::open(&cfg.db_path).map_err(|e| format!("База {}: {e}", cfg.db_path.display()))?;
         let id_secret = db.meta("client_id_secret").filter(|s| s.len() >= 32).unwrap_or_else(|| { let s = js::random_hex(32); db.set_meta("client_id_secret", &s); s });
-        let http = |b: reqwest::ClientBuilder| b.connect_timeout(Duration::from_secs(10)).build().map_err(|e| e.to_string());
+        let http = |b: reqwest::ClientBuilder| b.user_agent(crate::config::USER_AGENT).connect_timeout(Duration::from_secs(10)).build().map_err(|e| e.to_string());
         Ok(Ctx {
             router, clients: Default::default(), guard: Default::default(), limits: Default::default(), setup_code: Default::default(), setup_lock: Default::default(), id_secret,
             sync_misses: Limiter::new(300_000, 100), diag_limit: Limiter::new(3_600_000, 60), diag_count: Default::default(), popular: Default::default(),

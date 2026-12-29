@@ -207,7 +207,6 @@ fn install<'js>(c: &rquickjs::Ctx<'js>, sh: &Arc<Shared>, conn: Rc<RefCell<rusql
             let m = Method::from_bytes(method.as_bytes()).map_err(|_| "ERR_INVALID_METHOD".to_string())?;
             let mut r = if redirect == "follow" { &c.web } else { &c.direct }.request(m, u).timeout(Duration::from_secs(300));
             let h: Vec<(String, String)> = serde_json::from_str(&headers).unwrap_or_default();
-            if !h.iter().any(|x| x.0 == "user-agent") { r = r.header("user-agent", "node"); }
             if !h.iter().any(|x| x.0 == "accept") { r = r.header("accept", "*/*"); }
             for (k, v) in h { r = r.header(k, v); }
             if !body.is_empty() { r = r.body(body); }

@@ -177,5 +177,5 @@ pub fn pinned_client(u: &Url, ips: &[IpAddr], timeout: std::time::Duration) -> R
 }
 pub fn pinned(u: &Url, ips: &[IpAddr]) -> reqwest::ClientBuilder {
     let addrs: Vec<std::net::SocketAddr> = ips.iter().map(|i| (*i, 0).into()).collect();
-    reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).no_proxy().resolve_to_addrs(u.host_str().unwrap_or(""), &addrs)
+    reqwest::Client::builder().user_agent(crate::config::USER_AGENT).redirect(reqwest::redirect::Policy::none()).no_proxy().resolve_to_addrs(u.host_str().unwrap_or(""), &addrs)
 }
