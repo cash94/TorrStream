@@ -1,7 +1,7 @@
 //! Устройства: чей это запрос, адрес TorrServer устройства. Списки для админки — в devices.rs.
 use crate::ctx::Ctx;
 use crate::db;
-use crate::http::{Fail, Out, Req, Resp, Router};
+use crate::http::{Out, Req, Resp, Router};
 use crate::js::{self, now_ms};
 use crate::{guard, net_address as na, schemas, zod};
 use hmac::Mac;
@@ -81,35 +81,53 @@ pub fn all(c: &Ctx) -> Vec<(String, Value)> {
     out
 }
 
+fn given(q: &Req) -> Option<&str> {
+    [q.query.get("clientId"), q.body.get("clientId")].into_iter().flatten().find(|v| js::truthy(v)).and_then(|v| v.as_str()).filter(|s| zod::valid_key(s))
+}
 /// clientId запроса: явный — из запроса, иначе вычисленный с секретом сервера
-pub fn client_id(c: &Ctx, q: &Req) -> Result<String, Fail> {
-    let given = [q.query.get("clientId"), q.body.get("clientId")].into_iter().flatten().find(|v| js::truthy(v));
-    if let Some(id) = given.and_then(|v| v.as_str()).filter(|s| zod::valid_key(s)) {
+pub fn client_id(c: &Ctx, q: &Req) -> String {
+    if let Some(id) = given(q) {
         if let Some(mut k) = get(c, id) {
             if now_ms() - k["lastSeen"].as_i64().unwrap_or(0) > TOUCH_MS {
                 k["lastSeen"] = json!(now_ms());
                 touch(c, id, k);
             }
         }
-        return Ok(id.to_string());
+        return id.to_string();
     }
-    let or = |s: String| if s.is_empty() { "unknown".to_string() } else { s };
-    let (ua, lang, ip) = (or(q.header_lossy("user-agent")), or(q.header_lossy("accept-language")), q.address().text());
+    let Visit { ua, lang, ip, .. } = Visit::of(q);
     let data = format!("{ip}-{ua}-{lang}");
     let legacy = { use md5::Digest; hex::encode(md5::Md5::digest(data.as_bytes())) };
-    let id = if get(c, &legacy).is_some() { legacy } else {
-        let mut m = hmac::Hmac::<sha2::Sha256>::new_from_slice(c.id_secret.as_bytes()).unwrap();
-        m.update(data.as_bytes());
-        hex::encode(m.finalize().into_bytes())[..32].to_string()
-    };
-    match get(c, &id) {
-        Some(mut k) => { k["lastSeen"] = json!(now_ms()); k["ip"] = json!(ip); touch(c, &id, k); }
+    if get(c, &legacy).is_some() { return legacy; }
+    let mut m = hmac::Hmac::<sha2::Sha256>::new_from_slice(c.id_secret.as_bytes()).unwrap();
+    m.update(data.as_bytes());
+    hex::encode(m.finalize().into_bytes())[..32].to_string()
+}
+
+/// Заход устройства без своего clientId
+pub struct Visit { id: String, ua: String, lang: String, ip: String }
+impl Visit {
+    fn of(q: &Req) -> Visit {
+        let or = |s: String| if s.is_empty() { "unknown".to_string() } else { s };
+        Visit { id: q.client_id.clone(), ua: or(q.header_lossy("user-agent")), lang: or(q.header_lossy("accept-language")), ip: q.address().text() }
+    }
+}
+/// None — не обращение приложения: страницы и чужие адреса открывают и роботы
+pub fn visit(q: &Req) -> Option<Visit> {
+    let p = q.lower();
+    ((p.starts_with("/api/") || p.starts_with("/hls")) && given(q).is_none()).then(|| Visit::of(q))
+}
+/// Записывается только после удачного ответа: перебор адресов устройств не создаёт
+pub fn record(c: &Ctx, v: Visit) {
+    // Без firstSeen — строка, заведённая ради первой же записи истории или таймкода
+    match get(c, &v.id).filter(|k| !k["firstSeen"].is_null()) {
+        Some(mut k) => { k["lastSeen"] = json!(now_ms()); k["ip"] = json!(v.ip); touch(c, &v.id, k); }
         None => {
-            println!("🆕 Новый клиент: {id} (IP: {ip})");
-            save(c, &id, json!({ "firstSeen": now_ms(), "userAgent": ua, "ip": ip, "acceptLanguage": lang, "lastSeen": now_ms(), "torrentServer": null, "authEnabled": false }))?;
+            println!("🆕 Новый клиент: {} (IP: {})", v.id, v.ip);
+            let d = json!({ "firstSeen": now_ms(), "userAgent": v.ua, "ip": v.ip, "acceptLanguage": v.lang, "lastSeen": now_ms(), "torrentServer": null, "authEnabled": false });
+            if let Err(e) = save(c, &v.id, d) { eprintln!("[clients] {}: {e}", v.id); }
         }
     }
-    Ok(id)
 }
 
 fn get_config(c: &Arc<Ctx>, q: &Req) -> Out {

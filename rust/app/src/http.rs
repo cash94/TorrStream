@@ -169,7 +169,7 @@ fn is_asset(p: &str) -> bool {
 
 /// Чей запрос и можно ли ему: до любого маршрута
 fn gates(c: &Ctx, req: &mut Req) -> Result<(), Fail> {
-    if !(matches!(req.method, Method::GET | Method::HEAD) && is_asset(&req.path)) { req.client_id = clients::client_id(c, req)?; }
+    if !(matches!(req.method, Method::GET | Method::HEAD) && is_asset(&req.path)) { req.client_id = clients::client_id(c, req); }
     access::gate(c, req)?;
     guard::client_gate(c, req)
 }
@@ -244,9 +244,11 @@ pub async fn serve(c: Arc<Ctx>, peer: IpAddr, r: http::Request<Body>) -> http::R
     let label = format!("{} {}", req.method, req.path);
 
     let mut early = true;
-    let mut seen = None;
+    let (mut seen, mut visit) = (None, None);
     let result = if req.method == Method::OPTIONS && cors.answers() {
         Ok(Resp::new(204).set("content-length", "0"))
+    } else if guard::is_bot(&req) {
+        Err(Fail::code(403, "bot", "Доступ запрещён"))
     } else {
         let read = if is_get { Ok(Bytes::new()) } else { axum::body::to_bytes(body, BODY_LIMIT).await.map_err(|_| Fail::new(413, "request entity too large")) };
         match read.and_then(|raw| { let v = parse_body(&req.headers, &raw)?; Ok((raw, v)) }) {
@@ -255,6 +257,7 @@ pub async fn serve(c: Arc<Ctx>, peer: IpAddr, r: http::Request<Body>) -> http::R
                 req.body = v;
                 let pass = gates(&c, &mut req);
                 seen = crate::online::seen(&c, &req);
+                visit = clients::visit(&req);
                 match pass { Ok(()) => { early = false; route(&c, req).await } Err(e) => Err(e) }
             }
             Err(e) => Err(e),
@@ -262,6 +265,7 @@ pub async fn serve(c: Arc<Ctx>, peer: IpAddr, r: http::Request<Body>) -> http::R
     };
     let mut out = result.unwrap_or_else(|f| { if f.status >= 500 { eprintln!("❌ [{label}] {}", f.error); } f.resp() });
     if let Some(s) = seen { crate::online::record(&c, s, out.status.as_u16()); }
+    if let Some(v) = visit.filter(|_| out.status.as_u16() < 400) { clients::record(&c, v); }
 
     if !lower.starts_with("/hls") { out.put("x-content-type-options", "nosniff"); }
     if lower.starts_with("/potate") || lower.starts_with("/api/admin") {

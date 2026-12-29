@@ -83,6 +83,30 @@ pub fn cors(q: &Req) -> Cors {
     if !q.address().home() || q.lower().starts_with("/msx/") { Cors::Any } else { Cors::Closed }
 }
 
+/// Роботы, которым можно: поисковики, картинка ссылки в мессенджерах, проверка доступности
+const GOOD_BOTS: [&str; 15] = ["googlebot", "yandex", "bingbot", "duckduckbot", "mail.ru_bot", "applebot", "baiduspider", "seznambot",
+    "telegrambot", "discordbot", "slackbot", "twitterbot", "facebookexternalhit", "linkedinbot", "uptimerobot"];
+/// Роботы и сканеры, которые так себя и называют
+const BAD_BOTS: [&str; 25] = ["bot", "crawl", "spider", "scan", "censys", "zgrab", "nmap", "nikto", "sqlmap", "nuclei", "gobuster", "dirbuster", "scrapy", "httrack", "expanse", "paloalto",
+    "internet-measurement", "internetmeasurement", "l9explore", "l9tcpid", "leakix", "shodan", "netcraft", "headlesschrome", "chatgpt-user"];
+fn bad_agent(ua: &str) -> bool {
+    // Cubot — марка телефонов
+    let ua = ua.to_lowercase().replace("cubot", "");
+    BAD_BOTS.iter().any(|b| ua.contains(b)) && !GOOD_BOTS.iter().any(|b| ua.contains(b))
+}
+/// Адреса, которых у сервера нет: их перебирают в поисках чужих дыр
+fn trap(path: &str) -> bool {
+    if path.starts_with("/api/") || path.starts_with("/hls") { return false; }
+    let mut parts = path.split('/').filter(|s| !s.is_empty());
+    let first = path.trim_start_matches('/').split('/').next().unwrap_or("");
+    let ext = path.trim_end_matches('/').rsplit('/').next().and_then(|f| f.rsplit_once('.')).map_or("", |x| x.1);
+    matches!(ext, "php" | "php7" | "phtml" | "asp" | "aspx" | "jsp" | "cgi" | "env" | "sql" | "bak")
+        || matches!(first, "cgi-bin" | "phpmyadmin" | "pma" | "vendor" | "actuator" | "boaform" | "hnap1" | "solr" | "owa" | "geoserver" | "_ignition" | "wordpress")
+        || parts.any(|s| (s.starts_with('.') && s != ".well-known") || s.starts_with("%2e") || s.starts_with("wp-"))
+}
+/// Робот или сканер из интернета. Домашних не трогаем: там могут быть свои программы
+pub fn is_bot(q: &Req) -> bool { !q.address().home() && (trap(&q.lower()) || bad_agent(&q.header_lossy("user-agent"))) }
+
 /// Не больше max запросов с адреса за окно
 pub fn rate_limit(c: &Ctx, q: &Req, name: &'static str, max: u32, window: i64) -> Result<(), Fail> {
     let l = c.guard.limits.lock().unwrap().entry(name).or_insert_with(|| Arc::new(Limiter::new(window, max))).clone();
@@ -178,4 +202,22 @@ pub fn pinned_client(u: &Url, ips: &[IpAddr], timeout: std::time::Duration) -> R
 pub fn pinned(u: &Url, ips: &[IpAddr]) -> reqwest::ClientBuilder {
     let addrs: Vec<std::net::SocketAddr> = ips.iter().map(|i| (*i, 0).into()).collect();
     reqwest::Client::builder().user_agent(crate::config::USER_AGENT).redirect(reqwest::redirect::Policy::none()).no_proxy().resolve_to_addrs(u.host_str().unwrap_or(""), &addrs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{bad_agent, trap};
+    #[test]
+    fn bots() {
+        for u in ["Mozilla/5.0 (compatible; CensysInspect/1.1; +https://about.censys.io/)", "Mozilla/5.0 zgrab/0.x", "Mozilla/5.0 AppleWebKit/537.36 (compatible; GPTBot/1.2)", "Mozilla/5.0 (compatible; AhrefsBot/7.0)",
+            "Mozilla/5.0 (X11; Linux x86_64) HeadlessChrome/140.0 Safari/537.36", "Mozilla/5.0 (Linux; Android 5.0) (compatible; Bytespider)"] { assert!(bad_agent(u), "{u}"); }
+        for u in ["", "okhttp/3.12.13", "curl/8.5", "VLC/3.0.20 LibVLC/3.0.20", "Go-http-client/1.1", "Lavf/60.3.100", "TorrStream Server", "Mozilla/5.0 (SMART-TV; Linux; Tizen 6.5) Version/6.5 TV Safari/537.36",
+            "Mozilla/5.0 (Web0S; Linux/SmartTV) Chrome/79 Safari/537.36", "Mozilla/5.0 (Linux; Android 11; CUBOT P40) Chrome/120.0 Mobile", "Mozilla/5.0 (Windows NT 10.0) Chrome/130 YaBrowser/24 Safari/537.36",
+            "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)", "Mozilla/5.0 (compatible; YandexBot/3.0; +http://yandex.com/bots)", "TelegramBot (like TwitterBot)"] { assert!(!bad_agent(u), "{u}"); }
+    }
+    #[test]
+    fn traps() {
+        for p in ["/.env", "/.git/config", "/api.php", "/wp-login.php", "/blog/wp-includes/x.js", "/vendor/phpunit/x", "/cgi-bin/luci", "/index.php/", "/%2eenv", "/backup.sql"] { assert!(trap(p), "{p}"); }
+        for p in ["/", "/potate", "/robots.txt", "/.well-known/acme-challenge/x", "/js/player.js", "/msx/start.json", "/hls/a/.x", "/api/history", "/catalog-worker.js", "/favicon.ico"] { assert!(!trap(p), "{p}"); }
+    }
 }
