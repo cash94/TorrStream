@@ -112,16 +112,21 @@ impl Visit {
 /// None — не обращение приложения: страницы и чужие адреса открывают и роботы
 pub fn visit(q: &Req) -> Option<Visit> {
     let p = q.lower();
-    ((p.starts_with("/api/") || p.starts_with("/hls")) && given(q).is_none()).then(|| Visit::of(q))
+    // Гость ничего на сервере не хранит и со своим clientId виден только здесь:
+    // этот запрос приложение делает при каждом запуске
+    let mine = given(q).is_none() || p == "/api/client/config";
+    ((p.starts_with("/api/") || p.starts_with("/hls")) && mine && p != crate::history::VIEW).then(|| Visit::of(q))
 }
 /// Записывается только после удачного ответа: перебор адресов устройств не создаёт
 pub fn record(c: &Ctx, v: Visit) {
     // Без firstSeen — строка, заведённая ради первой же записи истории или таймкода
-    match get(c, &v.id).filter(|k| !k["firstSeen"].is_null()) {
+    let had = get(c, &v.id);
+    let ts = had.as_ref().map(|k| k["torrentServer"].clone()).unwrap_or(Value::Null);
+    match had.filter(|k| !k["firstSeen"].is_null()) {
         Some(mut k) => { k["lastSeen"] = json!(now_ms()); k["ip"] = json!(v.ip); touch(c, &v.id, k); }
         None => {
             println!("🆕 Новый клиент: {} (IP: {})", v.id, v.ip);
-            let d = json!({ "firstSeen": now_ms(), "userAgent": v.ua, "ip": v.ip, "acceptLanguage": v.lang, "lastSeen": now_ms(), "torrentServer": null, "authEnabled": false });
+            let d = json!({ "firstSeen": now_ms(), "userAgent": v.ua, "ip": v.ip, "acceptLanguage": v.lang, "lastSeen": now_ms(), "torrentServer": ts, "authEnabled": false });
             if let Err(e) = save(c, &v.id, d) { eprintln!("[clients] {}: {e}", v.id); }
         }
     }

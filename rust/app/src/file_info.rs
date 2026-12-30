@@ -97,9 +97,11 @@ fn describe(p: &Value) -> Value {
 trait Pipe: Sized { fn pipe<R>(self, f: impl FnOnce(Self) -> R) -> R { f(self) } }
 impl Pipe for String {}
 
-async fn info(c: &Ctx, q: &Req, hash: &str, file: &str, client: &str) -> Result<Value, Fail> {
+async fn info(c: &Ctx, q: &Req, v: &Map<String, Value>, client: &str) -> Result<Value, Fail> {
+    let (hash, file) = (s(v, "hash"), s(v, "fileId"));
     if let Some(v) = c.db.one("SELECT payload FROM file_info WHERE hash = ? AND file_id = ?", &[&hash, &file])?.and_then(|r| serde_json::from_str(r["payload"].as_str()?).ok()) { return Ok(v); }
-    let ts = clients::get(c, client).map(|d| js::str_or(d["torrentServer"].get("url"))).filter(|u| !u.is_empty()).ok_or_else(|| Fail::new(400, "TorrServer URL не найден"))?;
+    // Гость держит адрес TorrServer у себя и присылает его с запросом
+    let ts = v.get("torrserver").map(|u| js::string(u).trim_end_matches('/').to_string()).or_else(|| clients::get(c, client).map(|d| js::str_or(d["torrentServer"].get("url")))).filter(|u| !u.is_empty()).ok_or_else(|| Fail::new(400, "TorrServer URL не найден"))?;
     let (url, ips) = guard::check_upstream(c, q, &format!("{ts}/play/{}/{}", js::encode(hash), js::encode(file))).await?;
     let p = probe(c, &Input { url, ips }).await.ok_or_else(|| Fail::new(500, "FFprobe не смог проанализировать файл"))?;
     let v = describe(&p);
@@ -109,7 +111,7 @@ async fn info(c: &Ctx, q: &Req, hash: &str, file: &str, client: &str) -> Result<
 async fn get(c: Arc<Ctx>, q: Req) -> Out {
     let v = q.valid_query(&schemas::file_info())?;
     let id = q.q("clientId").filter(|x| !x.is_empty()).unwrap_or(&q.client_id);
-    match info(&c, &q, s(&v, "hash"), s(&v, "fileId"), id).await {
+    match info(&c, &q, &v, id).await {
         Ok(x) => Ok(Resp::json(x)),
         Err(e) if matches!(e.status, 400 | 403) => Err(Fail::body(e.status, json!({ "error": e.error }))),
         Err(e) => Err(e),
@@ -121,7 +123,7 @@ async fn prepare(c: Arc<Ctx>, q: Req) -> Out {
     let (hash, file) = (s(&v, "hash"), s(&v, "fileId"));
     let p = prefs::pair(&c, &q.client_id, &v)?;
     let tc = if q.q("timecode") == Some("1") { timecodes::position(&c, &q.client_id, hash, file)? } else { Value::Null };
-    let (i, err) = match info(&c, &q, hash, file, &q.client_id).await { Ok(x) => (x, Value::Null), Err(e) => (Value::Null, json!(e.error)) };
+    let (i, err) = match info(&c, &q, &v, &q.client_id).await { Ok(x) => (x, Value::Null), Err(e) => (Value::Null, json!(e.error)) };
     Ok(Resp::json(json!({ "success": true, "fileInfo": i, "fileInfoError": err, "prefs": p, "timecode": tc })))
 }
 pub fn routes(r: &mut Router) {

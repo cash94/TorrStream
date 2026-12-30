@@ -62,40 +62,43 @@ fn text(u: &Value, k: &str) -> String { u[k].as_str().unwrap_or("").into() }
 fn by_login(c: &Ctx, login: &str) -> db::R<Option<Value>> { c.db.one("SELECT * FROM users WHERE login_lc = ?", &[&login.to_lowercase()]) }
 fn by_id(c: &Ctx, id: i64) -> Result<Value, Fail> { c.db.one("SELECT * FROM users WHERE user_id = ?", &[&id])?.ok_or_else(|| Fail::code(404, "not_found", "Пользователь не найден")) }
 
-/// История, таймкоды и дорожки устройства — в учётку; свежее побеждает
-fn merge(c: &Ctx, from: &str, to: &str) -> db::R<()> {
-    c.db.tx(|t| {
-        db::ensure_client(t, to)?;
-        exec(t, "INSERT INTO timecodes (client_id, hash, file_id, timecode, duration, updated_at)
-            SELECT ?, hash, file_id, timecode, duration, updated_at FROM timecodes WHERE client_id = ?
-            ON CONFLICT(client_id, hash, file_id) DO UPDATE SET timecode = excluded.timecode, duration = excluded.duration, updated_at = excluded.updated_at
-            WHERE COALESCE(excluded.updated_at, 0) > COALESCE(timecodes.updated_at, 0)", &[&to, &from])?;
-        exec(t, "INSERT INTO media_timecodes (client_id, media_key, timecode, duration, hash, file_id, updated_at)
-            SELECT ?, media_key, timecode, duration, hash, file_id, updated_at FROM media_timecodes WHERE client_id = ?
-            ON CONFLICT(client_id, media_key) DO UPDATE SET timecode = excluded.timecode, duration = excluded.duration, hash = excluded.hash,
-            file_id = excluded.file_id, updated_at = excluded.updated_at
-            WHERE COALESCE(excluded.updated_at, 0) > COALESCE(media_timecodes.updated_at, 0)", &[&to, &from])?;
-        exec(t, "INSERT INTO timecode_links (client_id, hash, file_id, media_key, updated_at)
-            SELECT ?, hash, file_id, media_key, updated_at FROM timecode_links WHERE client_id = ?
-            ON CONFLICT(client_id, hash, file_id) DO UPDATE SET media_key = excluded.media_key, updated_at = excluded.updated_at
-            WHERE COALESCE(excluded.updated_at, 0) > COALESCE(timecode_links.updated_at, 0)", &[&to, &from])?;
-        exec(t, "INSERT INTO media_prefs (client_id, hash, file_id, audio_track, subtitle_track, updated_at)
-            SELECT ?, hash, file_id, audio_track, subtitle_track, updated_at FROM media_prefs WHERE client_id = ?
-            ON CONFLICT(client_id, hash, file_id) DO UPDATE SET audio_track = COALESCE(excluded.audio_track, media_prefs.audio_track),
-            subtitle_track = COALESCE(excluded.subtitle_track, media_prefs.subtitle_track), updated_at = excluded.updated_at
-            WHERE COALESCE(excluded.updated_at, 0) > COALESCE(media_prefs.updated_at, 0)", &[&to, &from])?;
-        let moved = exec(t, "INSERT INTO history (client_id, tmdb_id, media_type, title, poster_path, watched_at)
-            SELECT ?, tmdb_id, media_type, title, poster_path, watched_at FROM history WHERE client_id = ?
-            ON CONFLICT(client_id, tmdb_id, media_type) DO UPDATE SET title = excluded.title, poster_path = excluded.poster_path, watched_at = excluded.watched_at
-            WHERE COALESCE(excluded.watched_at, 0) > COALESCE(history.watched_at, 0)", &[&to, &from])?;
-        if moved > 0 { crate::history::trim(t, to, now_ms())?; }
-        Ok(())
-    })
+/// История, таймкоды, дорожки и избранное устройства — в учётку; свежее побеждает
+pub fn merge(t: &rusqlite::Connection, from: &str, to: &str) -> db::R<()> {
+    db::ensure_client(t, to)?;
+    exec(t, "INSERT INTO timecodes (client_id, hash, file_id, timecode, duration, updated_at)
+        SELECT ?, hash, file_id, timecode, duration, updated_at FROM timecodes WHERE client_id = ?
+        ON CONFLICT(client_id, hash, file_id) DO UPDATE SET timecode = excluded.timecode, duration = excluded.duration, updated_at = excluded.updated_at
+        WHERE COALESCE(excluded.updated_at, 0) > COALESCE(timecodes.updated_at, 0)", &[&to, &from])?;
+    exec(t, "INSERT INTO media_timecodes (client_id, media_key, timecode, duration, hash, file_id, updated_at)
+        SELECT ?, media_key, timecode, duration, hash, file_id, updated_at FROM media_timecodes WHERE client_id = ?
+        ON CONFLICT(client_id, media_key) DO UPDATE SET timecode = excluded.timecode, duration = excluded.duration, hash = excluded.hash,
+        file_id = excluded.file_id, updated_at = excluded.updated_at
+        WHERE COALESCE(excluded.updated_at, 0) > COALESCE(media_timecodes.updated_at, 0)", &[&to, &from])?;
+    exec(t, "INSERT INTO timecode_links (client_id, hash, file_id, media_key, updated_at)
+        SELECT ?, hash, file_id, media_key, updated_at FROM timecode_links WHERE client_id = ?
+        ON CONFLICT(client_id, hash, file_id) DO UPDATE SET media_key = excluded.media_key, updated_at = excluded.updated_at
+        WHERE COALESCE(excluded.updated_at, 0) > COALESCE(timecode_links.updated_at, 0)", &[&to, &from])?;
+    exec(t, "INSERT INTO media_prefs (client_id, hash, file_id, audio_track, subtitle_track, updated_at)
+        SELECT ?, hash, file_id, audio_track, subtitle_track, updated_at FROM media_prefs WHERE client_id = ?
+        ON CONFLICT(client_id, hash, file_id) DO UPDATE SET audio_track = COALESCE(excluded.audio_track, media_prefs.audio_track),
+        subtitle_track = COALESCE(excluded.subtitle_track, media_prefs.subtitle_track), updated_at = excluded.updated_at
+        WHERE COALESCE(excluded.updated_at, 0) > COALESCE(media_prefs.updated_at, 0)", &[&to, &from])?;
+    let moved = exec(t, "INSERT INTO history (client_id, tmdb_id, media_type, title, poster_path, watched_at)
+        SELECT ?, tmdb_id, media_type, title, poster_path, watched_at FROM history WHERE client_id = ?
+        ON CONFLICT(client_id, tmdb_id, media_type) DO UPDATE SET title = excluded.title, poster_path = excluded.poster_path, watched_at = excluded.watched_at
+        WHERE COALESCE(excluded.watched_at, 0) > COALESCE(history.watched_at, 0)", &[&to, &from])?;
+    if moved > 0 { crate::history::trim(t, to, now_ms())?; }
+    exec(t, "INSERT INTO favorites (client_id, tmdb_id, media_type, title, poster_path, vote_average, release_date, added_at)
+        SELECT ?, tmdb_id, media_type, title, poster_path, vote_average, release_date, added_at FROM favorites WHERE client_id = ?
+        ON CONFLICT(client_id, tmdb_id, media_type) DO UPDATE SET title = excluded.title, poster_path = excluded.poster_path,
+        vote_average = excluded.vote_average, release_date = excluded.release_date, added_at = excluded.added_at
+        WHERE COALESCE(excluded.added_at, 0) > COALESCE(favorites.added_at, 0)", &[&to, &from])?;
+    Ok(())
 }
 /// Данные устройства — в учётку. Ошибка слияния вход не срывает
 fn bring_device(c: &Ctx, device: Option<&str>, data_id: &str) {
     let Some(device) = device.filter(|d| !d.is_empty() && *d != data_id) else { return };
-    if let Err(e) = merge(c, device, data_id) { eprintln!("[accounts] Слияние данных устройства не удалось: {e}"); return; }
+    if let Err(e) = c.db.tx(|t| merge(t, device, data_id)) { eprintln!("[accounts] Слияние данных устройства не удалось: {e}"); return; }
     let Some(from) = clients::get(c, device) else { return };
     if js::str_or(from["torrentServer"].get("url")).is_empty() { return; }
     let mut to = clients::get(c, data_id).unwrap_or_else(|| json!({ "firstSeen": now_ms() }));

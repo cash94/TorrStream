@@ -3,7 +3,7 @@ use crate::ctx::Ctx;
 use crate::db::{self, exec};
 use crate::http::{Fail, Out, Req, Resp, Router};
 use crate::js::{self, now_ms};
-use crate::{schemas, timecodes};
+use crate::{guard, schemas, timecodes};
 use http::Method;
 use rusqlite::Connection;
 use serde_json::{json, Map, Value};
@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 const MAX: i64 = 100;
 const DAY: i64 = 86_400_000;
+pub const VIEW: &str = "/api/history/view";
 
 pub fn trim(t: &Connection, id: &str, at: i64) -> db::R<()> {
     exec(t, "DELETE FROM history WHERE client_id = ? AND rowid NOT IN (SELECT rowid FROM history WHERE client_id = ? ORDER BY watched_at DESC, rowid DESC LIMIT ?)", &[&id, &id, &MAX])?;
@@ -97,11 +98,24 @@ fn popular(c: &Arc<Ctx>, _: &Req) -> Out {
     let now = now_ms();
     Ok(Resp::json(json!({ "success": true, "items": p["items"], "refreshIn": DAY - now % DAY, "stale": p["updatedAt"].as_i64().unwrap_or(0) < now / DAY * DAY })).set("cache-control", "no-store"))
 }
+/// Гость начал фильм: считаем просмотр, не записывая, кто смотрел
+fn view(c: &Arc<Ctx>, q: &Req) -> Out {
+    guard::rate_limit(c, q, "popular-view", 120, 3_600_000)?;
+    let v = q.valid_body(&schemas::popular_view())?;
+    let s = |k: &str| v.get(k).and_then(|x| x.as_str());
+    c.db.exec("INSERT INTO popular_views (day, media_type, tmdb_id, title, poster_path, views) VALUES (?, ?, ?, ?, ?, 1)
+        ON CONFLICT(day, media_type, tmdb_id) DO UPDATE SET views = views + 1", &[&(now_ms() / DAY), &s("mediaType"), &s("tmdbId"), &s("title"), &s("posterPath")])?;
+    Ok(Resp::json(json!({ "success": true })))
+}
 fn refresh_popular(c: &Ctx) -> Result<(), String> {
     let now = now_ms();
+    let _ = c.db.exec("DELETE FROM popular_views WHERE day < ?", &[&(now / DAY - 7)]);
+    // Гости историю на сервере не хранят — от них только счётчик по дням
     let items: Vec<Value> = c.db.all("SELECT CAST(tmdb_id AS INTEGER) AS id, media_type, MAX(NULLIF(title, '')) AS title, MAX(NULLIF(poster_path, '')) AS poster_path
-        FROM history WHERE watched_at BETWEEN ? AND ? AND media_type IN ('movie', 'tv') GROUP BY media_type, tmdb_id ORDER BY COUNT(*) DESC, media_type, tmdb_id LIMIT 20",
-        &[&(now - 7 * DAY), &now]).map_err(|e| e.to_string())?.iter()
+        FROM (SELECT tmdb_id, media_type, title, poster_path, 1 AS n FROM history WHERE watched_at BETWEEN ? AND ? AND media_type IN ('movie', 'tv')
+            UNION ALL SELECT tmdb_id, media_type, title, poster_path, views FROM popular_views WHERE day >= ?)
+        GROUP BY media_type, tmdb_id ORDER BY SUM(n) DESC, media_type, tmdb_id LIMIT 20",
+        &[&(now - 7 * DAY), &now, &(now / DAY - 7)]).map_err(|e| e.to_string())?.iter()
         .map(|r| json!({ "id": r["id"], "media_type": r["media_type"], "title": r["title"], "name": r["title"], "poster_path": r["poster_path"] })).collect();
     let snap = json!({ "items": items, "updatedAt": now });
     let path = c.cfg.app_dir.join("popular-weekly.json");
@@ -129,6 +143,7 @@ pub fn start_popular(c: Arc<Ctx>) {
 
 pub fn routes(r: &mut Router) {
     r.on(Method::GET, "/api/history/popular-weekly", popular);
+    r.on(Method::POST, VIEW, view);
     r.on(Method::GET, "/api/history", list);
     r.on(Method::POST, "/api/history/add", add);
     r.on(Method::DELETE, "/api/history/remove", remove);

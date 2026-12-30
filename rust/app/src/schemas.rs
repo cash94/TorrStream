@@ -66,7 +66,7 @@ pub fn timecode_batch() -> Schema {
 }
 pub fn audio_pref() -> Schema { vec![("hash", s(1, 100)), ("fileId", body_file_id()), ("audioTrack", int(0.0))] }
 pub fn subtitle_pref() -> Schema { vec![("hash", s(1, 100)), ("fileId", body_file_id()), ("subtitleTrack", int(-1.0))] }
-pub fn file_info() -> Schema { vec![("hash", s(1, 100)), ("fileId", s(1, 100))] }
+pub fn file_info() -> Schema { vec![("hash", s(1, 100)), ("fileId", s(1, 100)), ("torrserver", opt(T::Str { min: 1, max: 500, re: None, url: true }))] }
 fn text_or_number() -> T { T::Or(vec![s(0, ANY), number(None)]) }
 pub fn hls_stream() -> Schema { vec![("url", T::Str { min: 0, max: ANY, re: None, url: true })] }
 pub fn hls_seek() -> Schema {
@@ -83,3 +83,18 @@ pub fn account_login() -> Schema { vec![("login", s(0, 64)), ("password", s(0, 2
 pub fn recover_check() -> Schema { vec![("code", s(0, 32))] }
 pub fn recover_reset() -> Schema { vec![("code", s(0, 32)), ("password", s(0, 256)), ("clientId", account_client())] }
 pub fn traffic_month() -> Schema { vec![("month", opt(re(ANY, r"^[0-9]{4}-[0-9]{2}$", r"/^\d{4}-\d{2}$/")))] }
+
+fn at() -> T { int(0.0) }
+fn hash() -> T { s(1, 100) }
+fn tmdb_num() -> T { T::ToStr(Box::new(T::Or(vec![re(10, r"^[0-9]{1,10}$", r"/^\d{1,10}$/"), int(1.0)]))) }
+pub fn sync_history() -> Schema { vec![("tmdbId", tmdb_num()), ("mediaType", T::Enum(MEDIA)), ("title", s(1, 500)), ("posterPath", nullish(s(0, 500))), ("at", at())] }
+pub fn sync_timecode() -> Schema { vec![("hash", hash()), ("fileId", body_file_id()), ("timecode", number(Some(0.0))), ("duration", nullish(number(Some(0.0)))), ("mediaKey", nullish(media_key())), ("at", at())] }
+pub fn sync_media() -> Schema { vec![("mediaKey", media_key()), ("timecode", number(Some(0.0))), ("duration", nullish(number(Some(0.0)))), ("hash", hash()), ("fileId", body_file_id()), ("at", at())] }
+pub fn sync_pref() -> Schema { vec![("hash", hash()), ("fileId", body_file_id()), ("audioTrack", nullish(int(0.0))), ("subtitleTrack", nullish(int(-1.0))), ("at", at())] }
+pub fn sync_favorite() -> Schema {
+    vec![("tmdbId", tmdb_num()), ("mediaType", T::Enum(MEDIA)), ("title", s(0, 500)), ("posterPath", nullish(s(0, 500))), ("voteAverage", nullish(number(None))), ("releaseDate", nullish(s(0, 30))), ("at", at())]
+}
+pub fn sync_removed() -> Schema { vec![("tmdbId", tmdb_num()), ("mediaType", T::Enum(MEDIA)), ("at", at())] }
+pub fn popular_view() -> Schema {
+    vec![("tmdbId", tmdb_num()), ("mediaType", T::Enum(MEDIA)), ("title", s(1, 200)), ("posterPath", nullish(re(200, r"^/[A-Za-z0-9._-]+$", r"/^\/[A-Za-z0-9._-]+$/")))]
+}

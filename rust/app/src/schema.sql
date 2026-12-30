@@ -251,6 +251,31 @@ CREATE TABLE IF NOT EXISTS visits (
   PRIMARY KEY (hour, platform)
 );
 
+-- Избранное учёток; у гостей оно только на устройстве
+CREATE TABLE IF NOT EXISTS favorites (
+  client_id    TEXT NOT NULL,
+  tmdb_id      TEXT NOT NULL,
+  media_type   TEXT NOT NULL,
+  title        TEXT,
+  poster_path  TEXT,
+  vote_average REAL,
+  release_date TEXT,
+  added_at     INTEGER,
+  PRIMARY KEY (client_id, tmdb_id, media_type),
+  FOREIGN KEY (client_id) REFERENCES clients(client_id) ON DELETE CASCADE
+);
+
+-- Просмотры гостей для «В тренде за неделю»: сколько раз за день, без того, кто смотрел
+CREATE TABLE IF NOT EXISTS popular_views (
+  day         INTEGER NOT NULL,
+  media_type  TEXT NOT NULL,
+  tmdb_id     TEXT NOT NULL,
+  title       TEXT,
+  poster_path TEXT,
+  views       INTEGER NOT NULL,
+  PRIMARY KEY (day, media_type, tmdb_id)
+);
+
 CREATE INDEX IF NOT EXISTS idx_timecodes_client ON timecodes(client_id);
 CREATE INDEX IF NOT EXISTS idx_prefs_client     ON media_prefs(client_id);
 CREATE INDEX IF NOT EXISTS idx_media_tc_client  ON media_timecodes(client_id);

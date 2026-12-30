@@ -39,6 +39,7 @@ mod tmdb;
 mod traffic;
 mod trailers;
 mod updater;
+mod user_data;
 mod vod;
 mod zod;
 
@@ -59,7 +60,7 @@ pub fn online() -> bool {
 
 fn routes() -> http::Router {
     let mut r = http::Router::default();
-    for f in [history::routes, clients::routes, devices::routes, timecodes::routes, prefs::routes, sync::routes, accounts::routes, admin::routes, cleanup::routes, traffic::routes, diagnostics::routes,
+    for f in [history::routes, user_data::routes, clients::routes, devices::routes, timecodes::routes, prefs::routes, sync::routes, accounts::routes, admin::routes, cleanup::routes, traffic::routes, diagnostics::routes,
         catalogs::routes, tmdb::routes, studios::routes, smarthub::routes, trailers::routes, search_sign::routes, status::routes, online::routes, file_info::routes, hls::routes, api_proxy::routes, speedtest::routes,
         front::routes, admin_ui::routes, modules::routes] { f(&mut r); }
     r

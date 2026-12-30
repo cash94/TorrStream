@@ -12,6 +12,7 @@
 | `services/access.js`, `guard.js`, `accounts.js` | `access.rs`, `guard.rs`, `accounts.rs` |
 | `services/clients.js`, `online.js`, `history.js`, `sync.js` | `clients.rs`, `online.rs`, `history.rs`, `sync.rs` |
 | `services/timecodes.js`, `media-prefs.js`, `cleanup.js` | `timecodes.rs`, `prefs.rs`, `cleanup.rs` |
+| — (только в Rust) | `user_data.rs`: выгрузка данных гостя на устройство и сверка учётки |
 | `services/tmdb.js`, `api-proxy.js`, `catalogs.js`, `studios.js` | `tmdb.rs`, `api_proxy.rs`, `catalogs.rs`, `studios.rs`, `studios.json` |
 | `services/smarthub.js`, `routes/trailers.js`, `search-sign.js` | `smarthub.rs`, `trailers.rs`, `search_sign.rs` |
 | `services/file-info.js`, `routes/speedtest.js`, `status.js` | `file_info.rs`, `speedtest.rs`, `status.rs` |
