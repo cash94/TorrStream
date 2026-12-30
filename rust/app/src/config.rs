@@ -2,7 +2,7 @@
 use std::env;
 use std::path::PathBuf;
 
-pub const VERSION: &str = "TorrStream.2.0.3";
+pub const VERSION: &str = "TorrStream.2.0.4";
 /// Так сервер представляется во всех своих запросах; без него часть зеркал отвечает 403.
 pub const USER_AGENT: &str = "TorrStream Server";
 
