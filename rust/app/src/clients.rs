@@ -11,10 +11,14 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 const TOUCH_MS: i64 = 10 * 60 * 1000;
+/// Молчащее дольше устройство из памяти убираем: в базе оно остаётся. Срок
+/// намного больше минуты между записями в базу, иначе пропал бы последний заход
+const IDLE_MS: i64 = 30 * 60 * 1000;
 
 #[derive(Default)]
 pub struct Clients {
-    known: Mutex<HashMap<String, Value>>,
+    /// Запись и когда к ней обращались
+    known: Mutex<HashMap<String, (Value, i64)>>,
     dirty: Mutex<HashSet<String>>,
 }
 
@@ -39,21 +43,21 @@ fn upsert(c: &Ctx, id: &str, d: &Value) -> db::R<usize> {
 
 pub fn get(c: &Ctx, id: &str) -> Option<Value> {
     if !zod::valid_key(id) { return None; }
-    if let Some(v) = c.clients.known.lock().unwrap().get(id) { return Some(v.clone()); }
+    if let Some(e) = c.clients.known.lock().unwrap().get_mut(id) { e.1 = now_ms(); return Some(e.0.clone()); }
     let v = from_row(&c.db.one("SELECT * FROM clients WHERE client_id = ?", &[&id]).ok()??);
-    c.clients.known.lock().unwrap().insert(id.into(), v.clone());
-    Some(v)
+    // Пока читали базу, запись могли сохранить заново — тогда верна она
+    Some(c.clients.known.lock().unwrap().entry(id.into()).or_insert((v, now_ms())).0.clone())
 }
 pub fn save(c: &Ctx, id: &str, d: Value) -> db::R<()> {
     if !zod::valid_key(id) { return Ok(()); }
     upsert(c, id, &d)?;
     c.clients.dirty.lock().unwrap().remove(id);
-    c.clients.known.lock().unwrap().insert(id.into(), d);
+    c.clients.known.lock().unwrap().insert(id.into(), (d, now_ms()));
     Ok(())
 }
 /// Мелкие правки (последнее обращение) пишутся в базу раз в минуту
 fn touch(c: &Ctx, id: &str, d: Value) {
-    c.clients.known.lock().unwrap().insert(id.into(), d);
+    c.clients.known.lock().unwrap().insert(id.into(), (d, now_ms()));
     c.clients.dirty.lock().unwrap().insert(id.into());
 }
 pub fn forget(c: &Ctx, id: &str) {
@@ -63,23 +67,16 @@ pub fn forget(c: &Ctx, id: &str) {
 pub fn flush(c: &Ctx) {
     let ids: Vec<String> = c.clients.dirty.lock().unwrap().drain().collect();
     for id in ids {
-        let d = c.clients.known.lock().unwrap().get(&id).cloned();
+        let d = c.clients.known.lock().unwrap().get(&id).map(|e| e.0.clone());
         if let Some(d) = d { if let Err(e) = upsert(c, &id, &d) { eprintln!("[clients] {id}: {e}"); } }
     }
+    drop_idle(&mut c.clients.known.lock().unwrap(), now_ms());
+}
+fn drop_idle(m: &mut HashMap<String, (Value, i64)>, now: i64) {
+    m.retain(|_, e| now - e.1 < IDLE_MS);
+    if m.capacity() > 4 * m.len() { m.shrink_to_fit(); }
 }
 pub fn count(c: &Ctx) -> i64 { c.db.count("SELECT COUNT(*) FROM clients", &[]) }
-pub fn all(c: &Ctx) -> Vec<(String, Value)> {
-    let known = c.clients.known.lock().unwrap().clone();
-    let mut seen = HashSet::new();
-    let mut out: Vec<(String, Value)> = c.db.all("SELECT * FROM clients", &[]).unwrap_or_default().iter().map(|r| {
-        let id = r["client_id"].as_str().unwrap_or("").to_string();
-        seen.insert(id.clone());
-        let d = known.get(&id).cloned().unwrap_or_else(|| from_row(r));
-        (id, d)
-    }).collect();
-    out.extend(known.into_iter().filter(|(k, _)| !seen.contains(k)));
-    out
-}
 
 fn given(q: &Req) -> Option<&str> {
     [q.query.get("clientId"), q.body.get("clientId")].into_iter().flatten().find(|v| js::truthy(v)).and_then(|v| v.as_str()).filter(|s| zod::valid_key(s))
@@ -172,4 +169,15 @@ fn set_config(c: &Arc<Ctx>, q: &Req) -> Out {
 pub fn routes(r: &mut Router) {
     r.on(Method::GET, "/api/client/config", get_config);
     r.on(Method::POST, "/api/client/config", set_config);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn idle() {
+        let mut m = HashMap::from([("старое".to_string(), (Value::Null, 0)), ("свежее".to_string(), (Value::Null, 1))]);
+        drop_idle(&mut m, IDLE_MS);
+        assert_eq!(m.keys().collect::<Vec<_>>(), ["свежее"]);
+    }
 }

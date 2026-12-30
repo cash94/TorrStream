@@ -25,7 +25,7 @@ const PRESETS: &[(&str, &str, &str, &str)] = &[
 ];
 
 pub struct Tmdb {
-    basic: Lru<Arc<Value>>, details: Lru<Arc<str>>, logos: Lru<Value>, home: Lru<Value>, discover: Lru<Value>, person: Lru<Value>, parts: Lru<Value>,
+    basic: Lru<Arc<Value>>, details: Lru<Arc<str>>, logos: Lru<Value>, home: Lru<Value>, discover: Lru<Value>, person: Lru<Arc<str>>, parts: Lru<Value>,
     flight: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>, sync: Mutex<Option<Value>>, archive: tokio::sync::Mutex<()>,
 }
 impl Default for Tmdb {
@@ -303,17 +303,18 @@ async fn seasons(c: Arc<Ctx>, q: Req) -> Out {
     Ok(Resp::json(Value::Object(o)))
 }
 /// Свежее из памяти, иначе из TMDB; TMDB не ответил — прежнее с пометкой stale
-fn cached_or(old: Option<(Value, i64)>, e: String) -> Result<(Value, bool), Fail> { old.map(|o| (o.0, true)).ok_or_else(|| gateway(e)) }
+fn cached_or<V>(old: Option<(V, i64)>, e: String) -> Result<(V, bool), Fail> { old.map(|o| (o.0, true)).ok_or_else(|| gateway(e)) }
 
 async fn person(c: Arc<Ctx>, q: Req) -> Out {
     let v = q.valid_query(&schemas::tmdb_person())?;
     let (id, role) = (s(&v, "id"), if s(&v, "role") == "crew" { "crew" } else { "cast" });
     let key = format!("{id}:{role}");
-    let reply = |items: &Value, cached: bool, stale: bool| {
+    // Список лежит готовым текстом: разобранный занимает в памяти в несколько раз больше
+    let reply = |items: &str, cached: bool, stale: bool| {
         let mut o = json!({ "success": true, "personId": id, "role": role, "cached": cached });
         if stale { o["stale"] = json!(true); }
-        o["items"] = items.clone();
-        Ok(Resp::json(o))
+        let head = o.to_string();
+        Ok(Resp::raw(200, "application/json; charset=utf-8", format!("{},\"items\":{items}}}", &head[..head.len() - 1])))
     };
     if let Some(x) = c.tmdb.person.fresh(&key, 3 * DAY) { return reply(&x, true, false); }
     let got: Result<Value, String> = async {
@@ -342,7 +343,7 @@ async fn person(c: Arc<Ctx>, q: Req) -> Out {
         Ok(Value::Array(list.into_iter().take(100).map(|x| x.1).collect()))
     }.await;
     match got {
-        Ok(x) => { c.tmdb.person.set(&key, x.clone()); reply(&x, false, false) }
+        Ok(x) => { let x: Arc<str> = x.to_string().into(); c.tmdb.person.set(&key, x.clone()); reply(&x, false, false) }
         Err(e) => { let (x, stale) = cached_or(c.tmdb.person.get(&key), e)?; reply(&x, true, stale) }
     }
 }

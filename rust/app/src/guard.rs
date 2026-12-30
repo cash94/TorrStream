@@ -164,8 +164,10 @@ pub fn client_gate(c: &Ctx, q: &Req) -> Result<(), Fail> {
 fn trusted_torrservers(c: &Ctx) -> HashSet<String> {
     let mut s = c.guard.saved.lock().unwrap();
     if now_ms() - s.0 > 30_000 {
-        let set = clients::all(c).into_iter().filter_map(|(_, d)| {
-            let ts = d.get("torrentServer")?;
+        // Только адреса: вся таблица устройств — это десятки тысяч строк
+        let rows = c.db.read("SELECT DISTINCT torrent_server FROM clients WHERE torrent_server IS NOT NULL", &[]).unwrap_or_default();
+        let set = rows.iter().filter_map(|r| {
+            let ts: Value = serde_json::from_str(r["torrent_server"].as_str()?).ok()?;
             if ts.get("external").is_some_and(|v| v == true) { return None; }
             Some(Url::parse(ts.get("url")?.as_str()?).ok()?.origin().ascii_serialization())
         }).collect();
